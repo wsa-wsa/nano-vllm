@@ -11,6 +11,7 @@ class Config:
     max_model_len: int = 4096
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
+    enable_prefix_cache: bool = False
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
     eos: int = -1
@@ -21,5 +22,10 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        if self.enable_prefix_cache and self.tensor_parallel_size > 1:
+            raise NotImplementedError(
+                "the Prefix KV path currently supports tensor_parallel_size=1 only; "
+                "disable enable_prefix_cache to use the Legacy TP path"
+            )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

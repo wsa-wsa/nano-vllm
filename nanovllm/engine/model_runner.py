@@ -19,6 +19,7 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        self.enable_prefix_cache = config.enable_prefix_cache
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -120,9 +121,23 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+    def prepare_block_tables(
+        self,
+        seqs: list[Sequence],
+        context_lens: list[int] | None = None,
+    ):
+        if context_lens is None:
+            valid_tables = [seq.block_table for seq in seqs]
+        else:
+            valid_tables = [
+                seq.block_table[:(context_len + self.block_size - 1) // self.block_size]
+                for seq, context_len in zip(seqs, context_lens)
+            ]
+        max_len = max(len(block_table) for block_table in valid_tables)
+        block_tables = [
+            block_table + [-1] * (max_len - len(block_table))
+            for block_table in valid_tables
+        ]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
@@ -135,11 +150,25 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
+        context_lens = []
+        has_paged_context = False
         for seq in seqs:
-            start = seq.num_cached_tokens
-            seqlen_q = seq.num_scheduled_tokens
-            end = start + seqlen_q
+            full_cache_hit = (
+                self.enable_prefix_cache
+                and seq.num_scheduled_tokens == 0
+                and seq.num_cached_tokens == seq.num_tokens
+                and bool(seq.block_table)
+            )
+            if full_cache_hit:
+                start = seq.num_tokens - 1
+                seqlen_q = 1
+                end = seq.num_tokens
+            else:
+                start = seq.num_cached_tokens
+                seqlen_q = seq.num_scheduled_tokens
+                end = start + seqlen_q
             seqlen_k = end
+            context_lens.append(seqlen_k)
             input_ids.extend(seq[start:end])
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
@@ -147,6 +176,10 @@ class ModelRunner:
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
             if not seq.block_table:    # warmup
+                continue
+            if full_cache_hit:
+                slot_mapping.append(-1)
+                has_paged_context = True
                 continue
             start_block = start // self.block_size
             end_block = (end + self.block_size - 1) // self.block_size
@@ -159,8 +192,12 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
+            has_paged_context |= seqlen_k > seqlen_q
+        if has_paged_context:    # prefix cache
+            block_tables = self.prepare_block_tables(
+                seqs,
+                context_lens if self.enable_prefix_cache else None,
+            )
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -173,17 +210,20 @@ class ModelRunner:
         input_ids = []
         positions = []
         slot_mapping = []
-        context_lens = []
+        context_lens_list = []
         for seq in seqs:
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
+            context_lens_list.append(len(seq))
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
+        block_tables = self.prepare_block_tables(
+            seqs,
+            context_lens_list if self.enable_prefix_cache else None,
+        )
+        context_lens = torch.tensor(context_lens_list, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
