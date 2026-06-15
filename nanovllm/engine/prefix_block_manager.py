@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from collections.abc import Callable, Hashable, Iterable, Sequence as TokenSequence
 from dataclasses import dataclass, field
+import heapq
 
 from nanovllm.engine.sequence import Sequence
 
@@ -18,6 +19,7 @@ class PrefixNode:
     block_tokens: TokenBlock
     block_id: int
     block_generation: int
+    last_access: int = 0
     children: dict[TokenBlock, PrefixNode] = field(default_factory=dict)
 
     @property
@@ -32,12 +34,19 @@ class CompletedPrefixTree:
         self.block_size = block_size
         self._roots: dict[Hashable | None, dict[TokenBlock, PrefixNode]] = {}
         self._nodes_by_identity: dict[BlockIdentity, PrefixNode] = {}
+        self._eviction_heap: list[
+            tuple[int, int, int, int, PrefixNode]
+        ] = []
+        self._clock = 0
+        self._heap_serial = 0
 
     def match(
         self,
         token_ids: TokenSequence[int],
         namespace: Hashable | None,
         generation_of: Callable[[int], int],
+        *,
+        touch: bool = True,
     ) -> tuple[list[int], int]:
         matched: list[int] = []
         parent: PrefixNode | None = None
@@ -57,6 +66,8 @@ class CompletedPrefixTree:
                 or self._nodes_by_identity.get(node.identity) is not node
             ):
                 break
+            if touch:
+                self._touch(node)
             matched.append(node.block_id)
             parent = node
         return matched, len(matched) * self.block_size
@@ -89,6 +100,7 @@ class CompletedPrefixTree:
                     or self._nodes_by_identity.get(node.identity) is not node
                 ):
                     raise RuntimeError("stale physical generation in prefix tree")
+                self._touch(node)
                 parent = node
                 continue
 
@@ -107,6 +119,7 @@ class CompletedPrefixTree:
             )
             children[key] = node
             self._nodes_by_identity[identity] = node
+            self._touch(node)
             added.append(identity)
             parent = node
         return tuple(added)
@@ -130,6 +143,36 @@ class CompletedPrefixTree:
             del self._roots[node.namespace]
         return True
 
+    def evict_leaf(
+        self,
+        protected: set[BlockIdentity] | None = None,
+    ) -> BlockIdentity:
+        protected = protected or set()
+        deferred: list[tuple[int, int, int, int, PrefixNode]] = []
+        while self._eviction_heap:
+            entry = heapq.heappop(self._eviction_heap)
+            stamp, _, block_id, generation, node = entry
+            identity = block_id, generation
+            if (
+                self._nodes_by_identity.get(identity) is not node
+                or node.last_access != stamp
+                or node.children
+            ):
+                continue
+            if identity in protected:
+                deferred.append(entry)
+                continue
+            parent = node.parent
+            self.discard_identity(identity)
+            if parent is not None and not parent.children:
+                self._push_eviction_candidate(parent)
+            for candidate in deferred:
+                heapq.heappush(self._eviction_heap, candidate)
+            return identity
+        for candidate in deferred:
+            heapq.heappush(self._eviction_heap, candidate)
+        raise RuntimeError("prefix tree has no evictable leaf")
+
     def clear(self) -> tuple[BlockIdentity, ...]:
         removed: list[BlockIdentity] = []
 
@@ -143,6 +186,7 @@ class CompletedPrefixTree:
                 visit(root)
         self._roots.clear()
         self._nodes_by_identity.clear()
+        self._eviction_heap.clear()
         return tuple(removed)
 
     @property
@@ -151,6 +195,35 @@ class CompletedPrefixTree:
 
     def contains_identity(self, identity: BlockIdentity) -> bool:
         return identity in self._nodes_by_identity
+
+    @property
+    def evictable_entries(self) -> tuple[PrefixNode, ...]:
+        return tuple(sorted(
+            (node for node in self._nodes_by_identity.values() if not node.children),
+            key=lambda node: (
+                node.last_access,
+                node.block_id,
+                node.block_generation,
+            ),
+        ))
+
+    def _touch(self, node: PrefixNode) -> None:
+        self._clock += 1
+        node.last_access = self._clock
+        self._push_eviction_candidate(node)
+
+    def _push_eviction_candidate(self, node: PrefixNode) -> None:
+        self._heap_serial += 1
+        heapq.heappush(
+            self._eviction_heap,
+            (
+                node.last_access,
+                self._heap_serial,
+                node.block_id,
+                node.block_generation,
+                node,
+            ),
+        )
 
     def check_invariants(self, generation_of: Callable[[int], int]) -> bool:
         visited: dict[BlockIdentity, PrefixNode] = {}
@@ -164,6 +237,7 @@ class CompletedPrefixTree:
             assert node.parent is parent
             assert len(node.block_tokens) == self.block_size
             assert generation_of(node.block_id) == node.block_generation
+            assert node.last_access > 0
             assert node.identity not in visited
             assert self._nodes_by_identity.get(node.identity) is node
             visited[node.identity] = node
@@ -242,6 +316,8 @@ class PrefixBlockManager:
 
     def _allocate_block(self) -> int:
         if not self.free_block_ids:
+            self.evict_cached_blocks_until_free(1)
+        if not self.free_block_ids:
             raise RuntimeError("no free KV cache blocks available")
         block_id = self.free_block_ids.popleft()
         block = self.blocks[block_id]
@@ -305,6 +381,11 @@ class PrefixBlockManager:
         new_blocks = seq.num_blocks - len(matched_blocks)
         if new_blocks < 0:
             raise RuntimeError("matched prefix exceeds the request block count")
+        protected = {
+            (block_id, self.blocks[block_id].generation)
+            for block_id in matched_blocks
+        }
+        self.evict_cached_blocks_until_free(new_blocks, protected=protected)
         if len(self.free_block_ids) < new_blocks:
             return -1
         return len(matched_blocks)
@@ -316,6 +397,11 @@ class PrefixBlockManager:
         if len(matched_blocks) != num_cached_blocks:
             raise RuntimeError("prefix match changed between can_allocate and allocate")
         new_count = seq.num_blocks - len(matched_blocks)
+        protected = {
+            (block_id, self.blocks[block_id].generation)
+            for block_id in matched_blocks
+        }
+        self.evict_cached_blocks_until_free(new_count, protected=protected)
         if len(self.free_block_ids) < new_count:
             raise RuntimeError("no free KV cache blocks available")
 
@@ -349,6 +435,8 @@ class PrefixBlockManager:
 
     def can_append(self, seq: Sequence) -> bool:
         needs_block = len(seq) % self.block_size == 1
+        if needs_block:
+            self.evict_cached_blocks_until_free(1)
         return not needs_block or bool(self.free_block_ids)
 
     def may_append(self, seq: Sequence) -> None:
@@ -377,17 +465,26 @@ class PrefixBlockManager:
         self,
         token_ids: TokenSequence[int],
         namespace: Hashable | None = None,
+        *,
+        touch: bool = False,
     ) -> int:
+        if namespace is None:
+            namespace = self.default_namespace
         _, matched_tokens = self.prefix_tree.match(
             token_ids,
             namespace,
             self._generation_of,
+            touch=touch,
         )
         return matched_tokens
 
     @property
     def prefix_entries(self) -> tuple[PrefixNode, ...]:
         return self.prefix_tree.entries
+
+    @property
+    def evictable_prefix_entries(self) -> tuple[PrefixNode, ...]:
+        return self.prefix_tree.evictable_entries
 
     def block_state(self, block_id: int) -> dict[str, int]:
         block = self.blocks[block_id]
@@ -404,6 +501,23 @@ class PrefixBlockManager:
         for block_id, generation in removed:
             self._release_cache_ref(block_id, generation)
         return len(removed)
+
+    def evict_cached_blocks_until_free(
+        self,
+        free_blocks: int,
+        *,
+        protected: set[BlockIdentity] | None = None,
+    ) -> int:
+        target = min(max(free_blocks, 0), len(self.blocks))
+        evicted = 0
+        while len(self.free_block_ids) < target and self.prefix_tree.entries:
+            try:
+                block_id, generation = self.prefix_tree.evict_leaf(protected)
+            except RuntimeError:
+                break
+            self._release_cache_ref(block_id, generation)
+            evicted += 1
+        return evicted
 
     def check_invariants(self, seqs: Iterable[Sequence] = ()) -> bool:
         free_list = list(self.free_block_ids)
