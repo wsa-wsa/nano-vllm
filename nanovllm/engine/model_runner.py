@@ -5,6 +5,12 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
+from nanovllm.engine.batch import (
+    COWAction,
+    KVBlockCopyAdapter,
+    RunnerOutput,
+    SchedulerBatch,
+)
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
@@ -14,7 +20,13 @@ from nanovllm.utils.loader import load_model
 
 class ModelRunner:
 
-    def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+    def __init__(
+        self,
+        config: Config,
+        rank: int,
+        event: Event | list[Event],
+        cow_copy_adapter: KVBlockCopyAdapter | None = None,
+    ):
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
@@ -23,6 +35,7 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.cow_copy_adapter = cow_copy_adapter
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -133,13 +146,70 @@ class ModelRunner:
                 seq.block_table[:(context_len + self.block_size - 1) // self.block_size]
                 for seq, context_len in zip(seqs, context_lens)
             ]
+        return self.stage_block_tables(valid_tables)
+
+    def stage_block_tables(self, valid_tables):
         max_len = max(len(block_table) for block_table in valid_tables)
         block_tables = [
-            block_table + [-1] * (max_len - len(block_table))
+            list(block_table) + [-1] * (max_len - len(block_table))
             for block_table in valid_tables
         ]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
+
+    @staticmethod
+    def _default_cow_copy(kv_cache: torch.Tensor, action: COWAction):
+        """Enqueue all-layer K/V COW on PyTorch's current CUDA stream."""
+
+        kv_cache[
+            :, :, action.destination_block_id, :action.valid_tokens
+        ].copy_(
+            kv_cache[:, :, action.source_block_id, :action.valid_tokens]
+        )
+
+    def execute_cow_actions(
+        self,
+        actions: tuple[COWAction, ...] | list[COWAction],
+        copy_adapter: KVBlockCopyAdapter | None = None,
+    ) -> tuple[int, ...]:
+        """Copy provisional COW pages before their first forward access.
+
+        Default copies are enqueued on the same current stream used by the
+        following model forward and therefore require no device synchronize.
+        An injected adapter may return a completion object with ``wait()``;
+        every such completion is waited before the caller may start forward.
+        Any copy or wait exception is intentionally propagated for scheduler
+        rollback.
+        """
+
+        adapter = (
+            copy_adapter
+            or getattr(self, "cow_copy_adapter", None)
+            or self._default_cow_copy
+        )
+        actions = tuple(actions)
+        completions = []
+        num_blocks = self.kv_cache.size(2)
+        cache_block_size = self.kv_cache.size(3)
+        for action in actions:
+            if action.valid_tokens >= self.block_size:
+                raise ValueError("COW is only valid for a partial block")
+            if action.valid_tokens > cache_block_size:
+                raise ValueError("COW valid token count exceeds the KV layout")
+            if not (
+                0 <= action.source_block_id < num_blocks
+                and 0 <= action.destination_block_id < num_blocks
+            ):
+                raise IndexError("COW block ID is outside the KV cache")
+            completion = adapter(self.kv_cache, action)
+            if completion is not None:
+                completions.append(completion)
+        for completion in completions:
+            wait = getattr(completion, "wait", None)
+            if not callable(wait):
+                raise TypeError("COW copy completion must provide wait()")
+            wait()
+        return tuple(action.transaction_id for action in actions)
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -227,6 +297,128 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
+    def prepare_scheduled_prefill(self, batch: SchedulerBatch):
+        input_ids = []
+        positions = []
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        max_seqlen_q = 0
+        max_seqlen_k = 0
+        slot_mapping = []
+        valid_tables = []
+        for plan in batch.sequences:
+            query_end = plan.query_end
+            query_tokens = plan.sequence[plan.query_start:query_end]
+            if len(query_tokens) != plan.query_token_count:
+                raise ValueError("scheduled query span is unavailable on the Sequence")
+            input_ids.extend(query_tokens)
+            positions.extend(range(plan.query_start, query_end))
+            cu_seqlens_q.append(
+                cu_seqlens_q[-1] + plan.query_token_count
+            )
+            cu_seqlens_k.append(cu_seqlens_k[-1] + plan.kv_context_len)
+            max_seqlen_q = max(max_seqlen_q, plan.query_token_count)
+            max_seqlen_k = max(max_seqlen_k, plan.kv_context_len)
+            slot_mapping.extend(plan.slot_mapping)
+            valid_tables.append(plan.valid_block_ids)
+
+        input_ids = torch.tensor(
+            input_ids, dtype=torch.int64, pin_memory=True
+        ).cuda(non_blocking=True)
+        positions = torch.tensor(
+            positions, dtype=torch.int64, pin_memory=True
+        ).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(
+            cu_seqlens_q, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(
+            cu_seqlens_k, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(
+            slot_mapping, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        sample_indices = torch.tensor(
+            [target.query_row for target in batch.sample_targets],
+            dtype=torch.int64,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+        has_paged_context = any(
+            plan.query_start > 0
+            or plan.kv_context_len > plan.query_token_count
+            or not plan.write_kv
+            for plan in batch.sequences
+        )
+        block_tables = (
+            self.stage_block_tables(valid_tables)
+            if has_paged_context
+            else None
+        )
+        set_context(
+            True,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            slot_mapping,
+            None,
+            block_tables,
+            sample_indices,
+        )
+        return input_ids, positions
+
+    def prepare_scheduled_decode(self, batch: SchedulerBatch):
+        input_ids = []
+        positions = []
+        slot_mapping = []
+        context_lens = []
+        valid_tables = []
+        for plan in batch.sequences:
+            query_end = plan.query_end
+            query_tokens = plan.sequence[plan.query_start:query_end]
+            if len(query_tokens) != 1:
+                raise ValueError("decode requires one available query token")
+            input_ids.extend(query_tokens)
+            positions.append(plan.query_start)
+            slot_mapping.extend(plan.slot_mapping)
+            context_lens.append(plan.kv_context_len)
+            valid_tables.append(plan.valid_block_ids)
+
+        input_ids = torch.tensor(
+            input_ids, dtype=torch.int64, pin_memory=True
+        ).cuda(non_blocking=True)
+        positions = torch.tensor(
+            positions, dtype=torch.int64, pin_memory=True
+        ).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(
+            slot_mapping, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        context_lens = torch.tensor(
+            context_lens, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        sample_indices = torch.tensor(
+            [target.query_row for target in batch.sample_targets],
+            dtype=torch.int64,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+        block_tables = self.stage_block_tables(valid_tables)
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+            sample_indices=sample_indices,
+        )
+        return input_ids, positions
+
+    def prepare_scheduled_sample(self, batch: SchedulerBatch):
+        temperatures = [
+            batch.sequences[target.sequence_index].sequence.temperature
+            for target in batch.sample_targets
+        ]
+        return torch.tensor(
+            temperatures, dtype=torch.float32, pin_memory=True
+        ).cuda(non_blocking=True)
+
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
@@ -258,6 +450,48 @@ class ModelRunner:
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
+
+    @torch.inference_mode()
+    def run_batch(
+        self,
+        batch: SchedulerBatch,
+        copy_adapter: KVBlockCopyAdapter | None = None,
+    ) -> RunnerOutput:
+        """Execute an explicit homogeneous batch without changing Legacy run."""
+
+        try:
+            completed_cow_transaction_ids = self.execute_cow_actions(
+                batch.cow_actions,
+                copy_adapter,
+            )
+            if batch.is_prefill:
+                input_ids, positions = self.prepare_scheduled_prefill(batch)
+            else:
+                input_ids, positions = self.prepare_scheduled_decode(batch)
+            temperatures = (
+                self.prepare_scheduled_sample(batch)
+                if self.rank == 0 and batch.sample_targets
+                else None
+            )
+            logits = self.run_model(input_ids, positions, batch.is_prefill)
+            if self.rank == 0 and batch.sample_targets:
+                token_ids = self.sampler(logits, temperatures).tolist()
+                samples = tuple(
+                    (
+                        batch.sequences[target.sequence_index].sequence_id,
+                        int(token_id),
+                    )
+                    for target, token_id in zip(batch.sample_targets, token_ids)
+                )
+            else:
+                samples = ()
+            return RunnerOutput(
+                batch_id=batch.batch_id,
+                samples=samples,
+                completed_cow_transaction_ids=completed_cow_transaction_ids,
+            )
+        finally:
+            reset_context()
 
     @torch.inference_mode()
     def capture_cudagraph(self):
