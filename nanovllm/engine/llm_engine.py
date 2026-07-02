@@ -50,11 +50,34 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        if self.config.enable_prefix_cache:
+            return self._prefix_step()
         seqs, is_prefill = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        return outputs, num_tokens
+
+    def _prefix_step(self):
+        scheduler_output = self.scheduler.schedule()
+        finished = []
+        for batch in scheduler_output.batches:
+            try:
+                result = self.model_runner.call("run_batch", batch)
+                finished.extend(self.scheduler.commit_batch(batch, result))
+            except BaseException:
+                if batch.batch_id in self.scheduler._inflight:
+                    self.scheduler.rollback_batch(batch)
+                raise
+        if scheduler_output.num_prefill_query_tokens:
+            num_tokens = scheduler_output.num_prefill_query_tokens
+        else:
+            num_tokens = -scheduler_output.num_sequences
+        outputs = [
+            (seq.seq_id, seq.completion_token_ids)
+            for seq in finished
+        ]
         return outputs, num_tokens
 
     def is_finished(self):
