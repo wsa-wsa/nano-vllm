@@ -15,6 +15,11 @@ from nanovllm.engine.batch import (
 )
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence, SequenceStatus
+from nanovllm.engine.prefix_coalescer import (
+    AdmissionPlan,
+    PrefixCoalescer,
+    PrefixRequest,
+)
 
 
 @dataclass(slots=True)
@@ -36,6 +41,10 @@ class PrefixScheduler(Scheduler):
         self._batch_ids = count(1)
         self._inflight: dict[int, _InflightBatch] = {}
         self.executed_prefill_query_tokens = 0
+        self.prefix_coalescer = PrefixCoalescer(
+            config.prefix_coalescing_min_tokens
+        )
+        self.last_coalescing_plan = AdmissionPlan((), (), ())
 
     def schedule(self) -> SchedulerOutput:
         if self._inflight:
@@ -64,7 +73,7 @@ class PrefixScheduler(Scheduler):
         query_tokens = 0
         phase: BatchPhase | None = None
 
-        for seq in tuple(self.waiting):
+        for seq in self._coalesced_waiting_candidates():
             seq_phase = (
                 BatchPhase.FRESH_PREFILL
                 if seq.num_completion_tokens == 0
@@ -83,7 +92,7 @@ class PrefixScheduler(Scheduler):
             if not seq.block_table:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    break
+                    continue
                 action = self.block_manager.allocate(seq, num_cached_blocks)
                 allocated_now = True
                 newly_allocated.add(seq.seq_id)
@@ -98,10 +107,19 @@ class PrefixScheduler(Scheduler):
                 self._undo_new_admission(seq, allocated_now, action)
                 raise RuntimeError("cached Prompt frontier exceeds the request length")
 
-            query_count = 1 if uncached_tokens == 0 else min(uncached_tokens, remaining)
+            if uncached_tokens == 0:
+                query_count = 1
+            else:
+                default_limit = min(uncached_tokens, remaining)
+                priority_limit = self.prefix_coalescer.chunk_limit(
+                    seq.seq_id,
+                    cached_for_query,
+                    max(1, default_limit),
+                )
+                query_count = min(uncached_tokens, remaining, priority_limit)
             if uncached_tokens > remaining and plans:
                 self._undo_new_admission(seq, allocated_now, action)
-                break
+                continue
             if query_count <= 0:
                 self._undo_new_admission(seq, allocated_now, action)
                 break
@@ -255,6 +273,11 @@ class PrefixScheduler(Scheduler):
                 seq,
                 min(plan.cached_tokens_after, seq.num_prompt_tokens),
             )
+            if batch.is_prefill:
+                self.prefix_coalescer.mark_published(
+                    seq.seq_id,
+                    min(plan.cached_tokens_after, seq.num_prompt_tokens),
+                )
             seq.num_cached_tokens = plan.cached_tokens_after
             seq.num_scheduled_tokens = 0
 
@@ -265,6 +288,7 @@ class PrefixScheduler(Scheduler):
                     self.running.append(seq)
                 seq.status = SequenceStatus.RUNNING
                 seq.is_prefill = False
+                self.prefix_coalescer.discard(seq.seq_id)
 
             if seq.seq_id in sample_by_sequence:
                 token_id = sample_by_sequence[seq.seq_id]
@@ -277,6 +301,7 @@ class PrefixScheduler(Scheduler):
                     self.block_manager.deallocate(seq)
                     if seq in self.running:
                         self.running.remove(seq)
+                    self.prefix_coalescer.discard(seq.seq_id)
                     finished.append(seq)
 
         if batch.is_prefill:
@@ -303,6 +328,7 @@ class PrefixScheduler(Scheduler):
                     self.running.remove(seq)
                 self.preempt(seq)
             seq.num_scheduled_tokens = 0
+            self.prefix_coalescer.discard(seq.seq_id)
         del self._inflight[batch.batch_id]
 
     def _get_inflight(self, batch: SchedulerBatch) -> _InflightBatch:
@@ -332,3 +358,45 @@ class PrefixScheduler(Scheduler):
             raise RuntimeError("prefill token budget exceeded")
         if output.num_sequences > self.max_num_seqs:
             raise RuntimeError("sequence budget exceeded")
+
+    def _coalesced_waiting_candidates(self) -> tuple[Sequence, ...]:
+        waiting = tuple(self.waiting)
+        if not waiting:
+            return ()
+        phase_is_fresh = waiting[0].num_completion_tokens == 0
+        phase_candidates = tuple(
+            seq
+            for seq in waiting
+            if (seq.num_completion_tokens == 0) == phase_is_fresh
+        )
+        active = tuple(seq for seq in phase_candidates if seq.block_table)
+        ready = tuple(seq for seq in phase_candidates if not seq.block_table)
+        active_views = tuple(self._prefix_request(seq) for seq in active)
+        ready_views = tuple(self._prefix_request(seq) for seq in ready)
+        plan = self.prefix_coalescer.plan_admissions(
+            ready_views,
+            active_views,
+            max(0, self.max_num_seqs - len(active)),
+        )
+        self.last_coalescing_plan = plan
+        ordered = self.prefix_coalescer.order_prefills(
+            (*active_views, *plan.admitted)
+        )
+        by_id = {seq.seq_id: seq for seq in phase_candidates}
+        return tuple(by_id[item.request_id] for item in ordered)
+
+    def _prefix_request(self, seq: Sequence) -> PrefixRequest:
+        return PrefixRequest(
+            request_id=seq.seq_id,
+            namespace=self.block_manager.default_namespace,
+            prompt_token_ids=tuple(seq.prompt_token_ids),
+            computed_tokens=min(seq.num_cached_tokens, seq.num_prompt_tokens),
+            cached_tokens=self.block_manager.cached_prefix_tokens(
+                seq.prompt_token_ids,
+                touch=False,
+            ),
+        )
+
+    def preempt(self, seq: Sequence):
+        self.prefix_coalescer.discard(seq.seq_id)
+        super().preempt(seq)
