@@ -36,34 +36,106 @@ class PrefixScheduler(Scheduler):
 
     def __init__(self, config):
         super().__init__(config)
-        self.max_num_prefill_tokens = config.max_num_batched_tokens
+        self.max_num_prefill_tokens = (
+            getattr(config, "max_num_prefill_tokens", None)
+            or config.max_num_batched_tokens
+        )
         self._step_ids = count(1)
         self._batch_ids = count(1)
         self._inflight: dict[int, _InflightBatch] = {}
         self.executed_prefill_query_tokens = 0
         self.prefix_coalescer = PrefixCoalescer(
-            config.prefix_coalescing_min_tokens
+            getattr(config, "prefix_coalescing_min_tokens", 256)
         )
         self.last_coalescing_plan = AdmissionPlan((), (), ())
+        self._single_slot_resume_turn = False
 
     def schedule(self) -> SchedulerOutput:
         if self._inflight:
             raise RuntimeError("the previous Prefix batch has not been finalized")
 
-        batch = self._schedule_waiting()
-        if batch is None:
-            batch = self._schedule_decode()
-        if batch is None and self.waiting:
-            batch = self._schedule_waiting()
-        if batch is None:
+        batches: list[SchedulerBatch] = []
+        has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
+        if has_fresh:
+            fresh = self._schedule_waiting(
+                BatchPhase.FRESH_PREFILL,
+                min(self.max_num_batched_tokens, self.max_num_prefill_tokens),
+                self.max_num_seqs,
+            )
+            while fresh is None and self.running:
+                self.preempt(self.running.pop())
+                fresh = self._schedule_waiting(
+                    BatchPhase.FRESH_PREFILL,
+                    min(self.max_num_batched_tokens, self.max_num_prefill_tokens),
+                    self.max_num_seqs,
+                )
+            if fresh is not None:
+                batches.append(fresh)
+        else:
+            has_resume = any(
+                seq.num_completion_tokens > 0 for seq in self.waiting
+            )
+            decode_token_budget = self.max_num_batched_tokens
+            decode_seq_budget = self.max_num_seqs
+            resume_only_turn = False
+            if self.running and has_resume:
+                if min(self.max_num_batched_tokens, self.max_num_seqs) == 1:
+                    resume_only_turn = self._single_slot_resume_turn
+                    self._single_slot_resume_turn = not self._single_slot_resume_turn
+                    if resume_only_turn:
+                        decode_token_budget = decode_seq_budget = 0
+                else:
+                    decode_token_budget -= 1
+                    decode_seq_budget -= 1
+
+            decode = self._schedule_decode(
+                decode_token_budget,
+                decode_seq_budget,
+            )
+            if decode is not None:
+                batches.append(decode)
+
+            used_tokens = sum(
+                plan.query_token_count
+                for batch in batches
+                for plan in batch.sequences
+            )
+            used_sequences = sum(len(batch.sequences) for batch in batches)
+            resume_token_budget = min(
+                self.max_num_batched_tokens - used_tokens,
+                self.max_num_prefill_tokens,
+            )
+            resume_seq_budget = self.max_num_seqs - used_sequences
+            resume = self._schedule_waiting(
+                BatchPhase.RESUMED_PREFILL,
+                resume_token_budget,
+                resume_seq_budget,
+            )
+            if resume is not None:
+                batches.append(resume)
+
+            if not batches and self.running and resume_only_turn:
+                decode = self._schedule_decode(
+                    self.max_num_batched_tokens,
+                    self.max_num_seqs,
+                )
+                if decode is not None:
+                    batches.append(decode)
+
+        if not batches:
             raise RuntimeError("no request can make progress under current KV capacity")
 
-        output = SchedulerOutput(next(self._step_ids), (batch,))
+        output = SchedulerOutput(next(self._step_ids), tuple(batches))
         self._validate_budget(output)
         return output
 
-    def _schedule_waiting(self) -> SchedulerBatch | None:
-        if not self.waiting:
+    def _schedule_waiting(
+        self,
+        phase: BatchPhase,
+        token_budget: int,
+        sequence_budget: int,
+    ) -> SchedulerBatch | None:
+        if not self.waiting or token_budget <= 0 or sequence_budget <= 0:
             return None
 
         plans: list[ScheduledSequence] = []
@@ -71,19 +143,17 @@ class PrefixScheduler(Scheduler):
         targets: list[SampleTarget] = []
         newly_allocated: set[int] = set()
         query_tokens = 0
-        phase: BatchPhase | None = None
-
-        for seq in self._coalesced_waiting_candidates():
+        for seq in self._coalesced_waiting_candidates(phase, sequence_budget):
             seq_phase = (
                 BatchPhase.FRESH_PREFILL
                 if seq.num_completion_tokens == 0
                 else BatchPhase.RESUMED_PREFILL
             )
-            if phase is not None and seq_phase is not phase:
+            if seq_phase is not phase:
+                raise RuntimeError("coalescer returned a request from another phase")
+            if len(plans) >= sequence_budget:
                 break
-            if len(plans) >= self.max_num_seqs:
-                break
-            remaining = self.max_num_batched_tokens - query_tokens
+            remaining = token_budget - query_tokens
             if remaining <= 0:
                 break
 
@@ -153,7 +223,6 @@ class PrefixScheduler(Scheduler):
             if cached_after == seq.num_tokens:
                 targets.append(SampleTarget(len(plans) - 1, row_start + query_count - 1))
             query_tokens += query_count
-            phase = seq_phase
 
         if not plans:
             return None
@@ -171,8 +240,12 @@ class PrefixScheduler(Scheduler):
         )
         return batch
 
-    def _schedule_decode(self) -> SchedulerBatch | None:
-        if not self.running:
+    def _schedule_decode(
+        self,
+        token_budget: int,
+        sequence_budget: int,
+    ) -> SchedulerBatch | None:
+        if not self.running or token_budget <= 0 or sequence_budget <= 0:
             return None
         plans: list[ScheduledSequence] = []
         targets: list[SampleTarget] = []
@@ -181,7 +254,7 @@ class PrefixScheduler(Scheduler):
         for seq in tuple(self.running):
             if seq not in self.running:
                 continue
-            if len(plans) >= min(self.max_num_seqs, self.max_num_batched_tokens):
+            if len(plans) >= min(sequence_budget, token_budget):
                 break
             if not self.block_manager.can_append(seq):
                 victim = next(
@@ -289,6 +362,9 @@ class PrefixScheduler(Scheduler):
                 seq.status = SequenceStatus.RUNNING
                 seq.is_prefill = False
                 self.prefix_coalescer.discard(seq.seq_id)
+            elif batch.is_prefill and seq in self.waiting:
+                self.waiting.remove(seq)
+                self.waiting.append(seq)
 
             if seq.seq_id in sample_by_sequence:
                 token_id = sample_by_sequence[seq.seq_id]
@@ -303,6 +379,14 @@ class PrefixScheduler(Scheduler):
                         self.running.remove(seq)
                     self.prefix_coalescer.discard(seq.seq_id)
                     finished.append(seq)
+
+            if (
+                batch.phase is BatchPhase.DECODE
+                and not seq.is_finished
+                and seq in self.running
+            ):
+                self.running.remove(seq)
+                self.running.append(seq)
 
         if batch.is_prefill:
             self.executed_prefill_query_tokens += sum(
@@ -359,15 +443,21 @@ class PrefixScheduler(Scheduler):
         if output.num_sequences > self.max_num_seqs:
             raise RuntimeError("sequence budget exceeded")
 
-    def _coalesced_waiting_candidates(self) -> tuple[Sequence, ...]:
+    def _coalesced_waiting_candidates(
+        self,
+        phase: BatchPhase,
+        max_admissions: int,
+    ) -> tuple[Sequence, ...]:
         waiting = tuple(self.waiting)
         if not waiting:
             return ()
-        phase_is_fresh = waiting[0].num_completion_tokens == 0
         phase_candidates = tuple(
             seq
             for seq in waiting
-            if (seq.num_completion_tokens == 0) == phase_is_fresh
+            if (
+                (seq.num_completion_tokens == 0)
+                == (phase is BatchPhase.FRESH_PREFILL)
+            )
         )
         active = tuple(seq for seq in phase_candidates if seq.block_table)
         ready = tuple(seq for seq in phase_candidates if not seq.block_table)
@@ -376,11 +466,19 @@ class PrefixScheduler(Scheduler):
         plan = self.prefix_coalescer.plan_admissions(
             ready_views,
             active_views,
-            max(0, self.max_num_seqs - len(active)),
+            max(0, max_admissions - len(active)),
         )
         self.last_coalescing_plan = plan
+        eligible_ids = {
+            *(item.request_id for item in active_views),
+            *(item.request_id for item in plan.admitted),
+        }
         ordered = self.prefix_coalescer.order_prefills(
-            (*active_views, *plan.admitted)
+            tuple(
+                self._prefix_request(seq)
+                for seq in phase_candidates
+                if seq.seq_id in eligible_ids
+            )
         )
         by_id = {seq.seq_id: seq for seq in phase_candidates}
         return tuple(by_id[item.request_id] for item in ordered)

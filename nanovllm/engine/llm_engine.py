@@ -62,13 +62,14 @@ class LLMEngine:
     def _prefix_step(self):
         scheduler_output = self.scheduler.schedule()
         finished = []
-        for batch in scheduler_output.batches:
+        for batch_index, batch in enumerate(scheduler_output.batches):
             try:
                 result = self.model_runner.call("run_batch", batch)
                 finished.extend(self.scheduler.commit_batch(batch, result))
             except BaseException:
-                if batch.batch_id in self.scheduler._inflight:
-                    self.scheduler.rollback_batch(batch)
+                for pending in reversed(scheduler_output.batches[batch_index:]):
+                    if pending.batch_id in self.scheduler._inflight:
+                        self.scheduler.rollback_batch(pending)
                 raise
         if scheduler_output.num_prefill_query_tokens:
             num_tokens = scheduler_output.num_prefill_query_tokens
