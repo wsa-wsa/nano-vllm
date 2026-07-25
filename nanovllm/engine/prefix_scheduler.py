@@ -54,6 +54,18 @@ class PrefixScheduler(Scheduler):
         if self._inflight:
             raise RuntimeError("the previous Prefix batch has not been finalized")
 
+        resume_turn = self._single_slot_resume_turn
+        try:
+            return self._build_schedule()
+        except BaseException:
+            self._single_slot_resume_turn = resume_turn
+            for state in reversed(tuple(self._inflight.values())):
+                if state.batch.batch_id in self._inflight:
+                    self.rollback_batch(state.batch)
+            raise
+
+    def _build_schedule(self) -> SchedulerOutput:
+
         batches: list[SchedulerBatch] = []
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
         if has_fresh:
@@ -142,103 +154,135 @@ class PrefixScheduler(Scheduler):
         actions: list[COWAction] = []
         targets: list[SampleTarget] = []
         newly_allocated: set[int] = set()
+        provisional: list[tuple[Sequence, bool, COWAction | None]] = []
         query_tokens = 0
-        for seq in self._coalesced_waiting_candidates(phase, sequence_budget):
-            seq_phase = (
-                BatchPhase.FRESH_PREFILL
-                if seq.num_completion_tokens == 0
-                else BatchPhase.RESUMED_PREFILL
-            )
-            if seq_phase is not phase:
-                raise RuntimeError("coalescer returned a request from another phase")
-            if len(plans) >= sequence_budget:
-                break
-            remaining = token_budget - query_tokens
-            if remaining <= 0:
-                break
-
-            action = None
-            allocated_now = False
-            if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                if num_cached_blocks == -1:
-                    continue
-                action = self.block_manager.allocate(seq, num_cached_blocks)
-                allocated_now = True
-                newly_allocated.add(seq.seq_id)
-
-            cached_for_query = (
-                action.cached_tokens_on_commit
-                if action is not None
-                else seq.num_cached_tokens
-            )
-            uncached_tokens = seq.num_tokens - cached_for_query
-            if uncached_tokens < 0:
-                self._undo_new_admission(seq, allocated_now, action)
-                raise RuntimeError("cached Prompt frontier exceeds the request length")
-
-            if uncached_tokens == 0:
-                query_count = 1
-            else:
-                default_limit = min(uncached_tokens, remaining)
-                priority_limit = self.prefix_coalescer.chunk_limit(
-                    seq.seq_id,
-                    cached_for_query,
-                    max(1, default_limit),
+        try:
+            for seq in self._coalesced_waiting_candidates(phase, sequence_budget):
+                seq_phase = (
+                    BatchPhase.FRESH_PREFILL
+                    if seq.num_completion_tokens == 0
+                    else BatchPhase.RESUMED_PREFILL
                 )
-                query_count = min(uncached_tokens, remaining, priority_limit)
-            if uncached_tokens > remaining and plans:
-                self._undo_new_admission(seq, allocated_now, action)
-                continue
-            if query_count <= 0:
-                self._undo_new_admission(seq, allocated_now, action)
-                break
+                if seq_phase is not phase:
+                    raise RuntimeError("coalescer returned a request from another phase")
+                if len(plans) >= sequence_budget:
+                    break
+                remaining = token_budget - query_tokens
+                if remaining <= 0:
+                    break
 
-            if uncached_tokens == 0:
-                query_start = seq.num_tokens - 1
-                write_kv = False
-                scheduled_tokens = 0
-                cached_after = seq.num_tokens
-            else:
-                query_start = cached_for_query
-                write_kv = True
-                scheduled_tokens = query_count
-                cached_after = query_start + query_count
+                action = None
+                allocated_now = False
+                if not seq.block_table:
+                    num_cached_blocks = self.block_manager.can_allocate(seq)
+                    if num_cached_blocks == -1:
+                        continue
+                    try:
+                        action = self.block_manager.allocate(seq, num_cached_blocks)
+                    except BaseException:
+                        pending = self.block_manager.pending_cow(seq)
+                        if pending is not None:
+                            self.block_manager.rollback_cow(pending)
+                        elif seq.block_table:
+                            self.block_manager.deallocate(seq)
+                        raise
+                    allocated_now = True
+                    newly_allocated.add(seq.seq_id)
+                provisional.append((seq, allocated_now, action))
 
-            seq.num_scheduled_tokens = scheduled_tokens
-            plan = ScheduledSequence.from_sequence(
-                seq,
-                block_size=self.block_size,
-                query_start=query_start,
-                query_token_count=query_count,
-                kv_context_len=cached_after,
-                cached_tokens_before=seq.num_cached_tokens,
-                cached_tokens_after=cached_after,
-                write_kv=write_kv,
+                cached_for_query = (
+                    action.cached_tokens_on_commit
+                    if action is not None
+                    else seq.num_cached_tokens
+                )
+                uncached_tokens = seq.num_tokens - cached_for_query
+                if uncached_tokens < 0:
+                    provisional.pop()
+                    newly_allocated.discard(seq.seq_id)
+                    self._undo_new_admission(seq, allocated_now, action)
+                    raise RuntimeError(
+                        "cached Prompt frontier exceeds the request length"
+                    )
+
+                if uncached_tokens == 0:
+                    query_count = 1
+                else:
+                    default_limit = min(uncached_tokens, remaining)
+                    priority_limit = self.prefix_coalescer.chunk_limit(
+                        seq.seq_id,
+                        cached_for_query,
+                        max(1, default_limit),
+                    )
+                    query_count = min(uncached_tokens, remaining, priority_limit)
+                if uncached_tokens > remaining and plans:
+                    provisional.pop()
+                    newly_allocated.discard(seq.seq_id)
+                    self._undo_new_admission(seq, allocated_now, action)
+                    continue
+                if query_count <= 0:
+                    provisional.pop()
+                    newly_allocated.discard(seq.seq_id)
+                    self._undo_new_admission(seq, allocated_now, action)
+                    break
+
+                if uncached_tokens == 0:
+                    query_start = seq.num_tokens - 1
+                    write_kv = False
+                    scheduled_tokens = 0
+                    cached_after = seq.num_tokens
+                else:
+                    query_start = cached_for_query
+                    write_kv = True
+                    scheduled_tokens = query_count
+                    cached_after = query_start + query_count
+
+                seq.num_scheduled_tokens = scheduled_tokens
+                plan = ScheduledSequence.from_sequence(
+                    seq,
+                    block_size=self.block_size,
+                    query_start=query_start,
+                    query_token_count=query_count,
+                    kv_context_len=cached_after,
+                    cached_tokens_before=seq.num_cached_tokens,
+                    cached_tokens_after=cached_after,
+                    write_kv=write_kv,
+                )
+                row_start = query_tokens
+                plans.append(plan)
+                if action is not None:
+                    actions.append(action)
+                if cached_after == seq.num_tokens:
+                    targets.append(
+                        SampleTarget(len(plans) - 1, row_start + query_count - 1)
+                    )
+                query_tokens += query_count
+
+            if not plans:
+                return None
+            batch = SchedulerBatch(
+                next(self._batch_ids),
+                phase,
+                tuple(plans),
+                tuple(actions),
+                tuple(targets),
             )
-            row_start = query_tokens
-            plans.append(plan)
-            if action is not None:
-                actions.append(action)
-            if cached_after == seq.num_tokens:
-                targets.append(SampleTarget(len(plans) - 1, row_start + query_count - 1))
-            query_tokens += query_count
-
-        if not plans:
-            return None
-        batch = SchedulerBatch(
-            next(self._batch_ids),
-            phase,
-            tuple(plans),
-            tuple(actions),
-            tuple(targets),
-        )
-        self._inflight[batch.batch_id] = _InflightBatch(
-            batch,
-            frozenset(newly_allocated),
-            frozenset(),
-        )
-        return batch
+            self._inflight[batch.batch_id] = _InflightBatch(
+                batch,
+                frozenset(newly_allocated),
+                frozenset(),
+            )
+            return batch
+        except BaseException:
+            for seq, allocated_now, action in reversed(provisional):
+                if allocated_now:
+                    pending = self.block_manager.pending_cow(seq)
+                    if action is not None and pending is not None:
+                        self.block_manager.rollback_cow(action)
+                    elif seq.block_table:
+                        self.block_manager.deallocate(seq)
+                seq.num_scheduled_tokens = 0
+                self.prefix_coalescer.discard(seq.seq_id)
+            raise
 
     def _schedule_decode(
         self,
@@ -250,62 +294,74 @@ class PrefixScheduler(Scheduler):
         plans: list[ScheduledSequence] = []
         targets: list[SampleTarget] = []
         appended_block: set[int] = set()
+        provisional: list[tuple[Sequence, bool]] = []
 
-        for seq in tuple(self.running):
-            if seq not in self.running:
-                continue
-            if len(plans) >= min(sequence_budget, token_budget):
-                break
-            if not self.block_manager.can_append(seq):
-                victim = next(
-                    (
-                        candidate
-                        for candidate in reversed(self.running)
-                        if candidate is not seq
-                        and all(plan.sequence is not candidate for plan in plans)
-                    ),
-                    None,
-                )
-                if victim is not None:
-                    self.running.remove(victim)
-                    self.preempt(victim)
-                if not self.block_manager.can_append(seq):
-                    self.running.remove(seq)
-                    self.preempt(seq)
+        try:
+            for seq in tuple(self.running):
+                if seq not in self.running:
                     continue
+                if len(plans) >= min(sequence_budget, token_budget):
+                    break
+                if not self.block_manager.can_append(seq):
+                    victim = next(
+                        (
+                            candidate
+                            for candidate in reversed(self.running)
+                            if candidate is not seq
+                            and all(plan.sequence is not candidate for plan in plans)
+                        ),
+                        None,
+                    )
+                    if victim is not None:
+                        self.running.remove(victim)
+                        self.preempt(victim)
+                    if not self.block_manager.can_append(seq):
+                        self.running.remove(seq)
+                        self.preempt(seq)
+                        continue
 
-            old_table_len = len(seq.block_table)
-            self.block_manager.may_append(seq)
-            if len(seq.block_table) != old_table_len:
-                appended_block.add(seq.seq_id)
-            seq.num_scheduled_tokens = 1
-            seq.is_prefill = False
-            plan = ScheduledSequence.from_sequence(
-                seq,
-                block_size=self.block_size,
-                query_start=seq.num_tokens - 1,
-                query_token_count=1,
-                kv_context_len=seq.num_tokens,
-                cached_tokens_before=seq.num_cached_tokens,
-                cached_tokens_after=seq.num_tokens,
+                old_table_len = len(seq.block_table)
+                self.block_manager.may_append(seq)
+                appended_now = len(seq.block_table) != old_table_len
+                if appended_now:
+                    appended_block.add(seq.seq_id)
+                seq.num_scheduled_tokens = 1
+                seq.is_prefill = False
+                provisional.append((seq, appended_now))
+                plan = ScheduledSequence.from_sequence(
+                    seq,
+                    block_size=self.block_size,
+                    query_start=seq.num_tokens - 1,
+                    query_token_count=1,
+                    kv_context_len=seq.num_tokens,
+                    cached_tokens_before=seq.num_cached_tokens,
+                    cached_tokens_after=seq.num_tokens,
+                )
+                plans.append(plan)
+                targets.append(SampleTarget(len(plans) - 1, len(plans) - 1))
+
+            if not plans:
+                return None
+            batch = SchedulerBatch(
+                next(self._batch_ids),
+                BatchPhase.DECODE,
+                tuple(plans),
+                sample_targets=tuple(targets),
             )
-            plans.append(plan)
-            targets.append(SampleTarget(len(plans) - 1, len(plans) - 1))
-
-        if not plans:
-            return None
-        batch = SchedulerBatch(
-            next(self._batch_ids),
-            BatchPhase.DECODE,
-            tuple(plans),
-            sample_targets=tuple(targets),
-        )
-        self._inflight[batch.batch_id] = _InflightBatch(
-            batch,
-            frozenset(),
-            frozenset(appended_block),
-        )
-        return batch
+            self._inflight[batch.batch_id] = _InflightBatch(
+                batch,
+                frozenset(),
+                frozenset(appended_block),
+            )
+            return batch
+        except BaseException:
+            for seq, appended_now in reversed(provisional):
+                if appended_now:
+                    if seq in self.running:
+                        self.running.remove(seq)
+                    self.preempt(seq)
+                seq.num_scheduled_tokens = 0
+            raise
 
     def commit_batch(
         self,
