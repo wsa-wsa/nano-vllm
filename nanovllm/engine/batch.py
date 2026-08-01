@@ -382,9 +382,12 @@ class RunnerOutput:
 class KVBlockCopyAdapter(Protocol):
     """Injectable COW copy operation.
 
-    Implementations must enqueue the full copy on the current CUDA stream, or
-    establish an equivalent dependency before returning.  Exceptions are
-    deliberately propagated so the scheduler can roll back provisional state.
+    Implementations must enqueue the full copy on the current CUDA stream or
+    return a completion whose ``wait()`` quiesces work even when it reports an
+    asynchronous failure. An adapter must not raise after enqueueing work that
+    is not ordered on the current stream and for which it returned no
+    completion. Exceptions are propagated only after returned completions are
+    drained, so the scheduler can safely roll back provisional pages.
     """
 
     def __call__(

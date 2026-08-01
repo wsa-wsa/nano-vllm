@@ -1,4 +1,6 @@
 import pickle
+from types import TracebackType
+
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -178,8 +180,12 @@ class ModelRunner:
         following model forward and therefore require no device synchronize.
         An injected adapter may return a completion object with ``wait()``;
         every such completion is waited before the caller may start forward.
-        Any copy or wait exception is intentionally propagated for scheduler
-        rollback.
+        An adapter that uses another stream must return such a completion and
+        report asynchronous failure from ``wait()``; it must not raise after
+        enqueueing work whose lifetime cannot otherwise be drained. Any copy
+        or wait exception is propagated only after all returned completions
+        have been drained, so scheduler rollback cannot recycle pages that an
+        earlier asynchronous copy still accesses.
         """
 
         adapter = (
@@ -188,7 +194,6 @@ class ModelRunner:
             or self._default_cow_copy
         )
         actions = tuple(actions)
-        completions = []
         num_blocks = self.kv_cache.size(2)
         cache_block_size = self.kv_cache.size(3)
         for action in actions:
@@ -201,14 +206,33 @@ class ModelRunner:
                 and 0 <= action.destination_block_id < num_blocks
             ):
                 raise IndexError("COW block ID is outside the KV cache")
-            completion = adapter(self.kv_cache, action)
+
+        completions = []
+        first_failure: tuple[BaseException, TracebackType | None] | None = None
+        for action in actions:
+            try:
+                completion = adapter(self.kv_cache, action)
+            except BaseException as exc:
+                first_failure = exc, exc.__traceback__
+                break
             if completion is not None:
                 completions.append(completion)
         for completion in completions:
-            wait = getattr(completion, "wait", None)
-            if not callable(wait):
-                raise TypeError("COW copy completion must provide wait()")
-            wait()
+            try:
+                wait = getattr(completion, "wait", None)
+                if not callable(wait):
+                    raise TypeError("COW copy completion must provide wait()")
+                wait()
+            except BaseException as exc:
+                if first_failure is None:
+                    first_failure = exc, exc.__traceback__
+                else:
+                    first_failure[0].add_note(
+                        f"additional COW completion failure while draining: {exc!r}"
+                    )
+        if first_failure is not None:
+            error, traceback = first_failure
+            raise error.with_traceback(traceback)
         return tuple(action.transaction_id for action in actions)
 
     def prepare_prefill(self, seqs: list[Sequence]):
