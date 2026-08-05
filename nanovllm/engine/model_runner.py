@@ -8,6 +8,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.batch import (
+    BatchPhase,
     COWAction,
     KVBlockCopyAdapter,
     RunnerOutput,
@@ -391,6 +392,15 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_scheduled_decode(self, batch: SchedulerBatch):
+        """Prepare any homogeneous one-query-token batch for paged attention.
+
+        Besides ordinary Decode batches, a Prefix/COW follower often has only
+        its final Prompt token left.  Its attention contract is identical to a
+        decode token once the COW actions have materialized the cached prefix:
+        store the current K/V, then attend over the complete paged context.
+        Keeping the scheduler phase unchanged preserves Prefill accounting and
+        commit semantics while avoiding the launch-heavy varlen Prefill path.
+        """
         input_ids = []
         positions = []
         slot_mapping = []
@@ -484,11 +494,32 @@ class ModelRunner:
         """Execute an explicit homogeneous batch without changing Legacy run."""
 
         try:
+            if self._can_use_legacy_prefill_fast_path(batch):
+                sequences = [plan.sequence for plan in batch.sequences]
+                input_ids, positions = self.prepare_prefill(sequences)
+                temperatures = (
+                    self.prepare_sample(sequences) if self.rank == 0 else None
+                )
+                logits = self.run_model(input_ids, positions, True)
+                token_ids = (
+                    self.sampler(logits, temperatures).tolist()
+                    if self.rank == 0
+                    else ()
+                )
+                samples = tuple(
+                    (plan.sequence_id, int(token_id))
+                    for plan, token_id in zip(batch.sequences, token_ids)
+                )
+                return RunnerOutput(batch.batch_id, samples, ())
+
             completed_cow_transaction_ids = self.execute_cow_actions(
                 batch.cow_actions,
                 copy_adapter,
             )
-            if batch.is_prefill:
+            use_paged_single_query = all(
+                plan.query_token_count == 1 for plan in batch.sequences
+            )
+            if batch.is_prefill and not use_paged_single_query:
                 input_ids, positions = self.prepare_scheduled_prefill(batch)
             else:
                 input_ids, positions = self.prepare_scheduled_decode(batch)
@@ -497,7 +528,11 @@ class ModelRunner:
                 if self.rank == 0 and batch.sample_targets
                 else None
             )
-            logits = self.run_model(input_ids, positions, batch.is_prefill)
+            logits = self.run_model(
+                input_ids,
+                positions,
+                batch.is_prefill and not use_paged_single_query,
+            )
             if self.rank == 0 and batch.sample_targets:
                 token_ids = self.sampler(logits, temperatures).tolist()
                 samples = tuple(
@@ -516,6 +551,34 @@ class ModelRunner:
             )
         finally:
             reset_context()
+
+    @staticmethod
+    def _can_use_legacy_prefill_fast_path(batch: SchedulerBatch) -> bool:
+        """Recognize the exact full-Prefill subset of the Legacy contract.
+
+        This path is intentionally narrow: no provisional COW, no read-only
+        query, no partial chunk, and exactly one final-row sample per request.
+        Scheduler commit/rollback remains structured; only host/device staging
+        and the already-validated homogeneous Prefill forward are reused.
+        """
+
+        if (
+            batch.phase is not BatchPhase.FRESH_PREFILL
+            or batch.cow_actions
+            or len(batch.sample_targets) != len(batch.sequences)
+        ):
+            return False
+        if tuple(
+            target.sequence_index for target in batch.sample_targets
+        ) != tuple(range(len(batch.sequences))):
+            return False
+        return all(
+            plan.write_kv
+            and plan.query_start == plan.sequence.num_cached_tokens
+            and plan.query_token_count == plan.sequence.num_scheduled_tokens
+            and plan.cached_tokens_after == plan.sequence.num_tokens
+            for plan in batch.sequences
+        )
 
     @torch.inference_mode()
     def capture_cudagraph(self):
