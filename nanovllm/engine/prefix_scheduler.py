@@ -45,7 +45,12 @@ class PrefixScheduler(Scheduler):
         self._inflight: dict[int, _InflightBatch] = {}
         self.executed_prefill_query_tokens = 0
         self.prefix_coalescer = PrefixCoalescer(
-            getattr(config, "prefix_coalescing_min_tokens", 256)
+            getattr(config, "prefix_coalescing_min_tokens", 256),
+            min_saved_tokens=getattr(
+                config,
+                "prefix_coalescing_min_saved_tokens",
+                0,
+            ),
         )
         self.last_coalescing_plan = AdmissionPlan((), (), ())
         self._single_slot_resume_turn = False
