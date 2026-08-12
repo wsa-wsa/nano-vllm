@@ -14,21 +14,6 @@ TokenBlock = tuple[int, ...]
 BlockIdentity = tuple[int, int]
 
 
-@dataclass(frozen=True, slots=True)
-class PrefixMatch:
-    block_identities: tuple[BlockIdentity, ...]
-    matched_tokens: int
-    block_size: int
-
-    @property
-    def full_block_count(self) -> int:
-        return self.matched_tokens // self.block_size
-
-    @property
-    def partial_tokens(self) -> int:
-        return self.matched_tokens % self.block_size
-
-
 @dataclass(slots=True)
 class _COWTransaction:
     action: COWAction
@@ -59,9 +44,7 @@ class CompletedPrefixTree:
         self.block_size = block_size
         self._roots: dict[Hashable | None, dict[TokenBlock, PrefixNode]] = {}
         self._nodes_by_identity: dict[BlockIdentity, PrefixNode] = {}
-        self._eviction_heap: list[
-            tuple[int, int, int, int, PrefixNode]
-        ] = []
+        self._eviction_heap: list[tuple[int, int, PrefixNode]] = []
         self._clock = 0
         self._heap_serial = 0
 
@@ -119,9 +102,8 @@ class CompletedPrefixTree:
         namespace: Hashable | None,
         generation_of: Callable[[int], int],
     ) -> tuple[BlockIdentity, ...]:
-        published_tokens = min(len(token_ids), len(block_ids) * self.block_size)
         published_blocks = min(
-            (published_tokens + self.block_size - 1) // self.block_size,
+            (len(token_ids) + self.block_size - 1) // self.block_size,
             len(block_ids),
         )
         parent: PrefixNode | None = None
@@ -207,11 +189,11 @@ class CompletedPrefixTree:
         protected: set[BlockIdentity] | None = None,
     ) -> BlockIdentity:
         protected = protected or set()
-        deferred: list[tuple[int, int, int, int, PrefixNode]] = []
+        deferred: list[tuple[int, int, PrefixNode]] = []
         while self._eviction_heap:
             entry = heapq.heappop(self._eviction_heap)
-            stamp, _, block_id, generation, node = entry
-            identity = block_id, generation
+            stamp, _, node = entry
+            identity = node.identity
             if (
                 self._nodes_by_identity.get(identity) is not node
                 or node.last_access != stamp
@@ -233,20 +215,11 @@ class CompletedPrefixTree:
         raise RuntimeError("prefix tree has no evictable leaf")
 
     def clear(self) -> tuple[BlockIdentity, ...]:
-        removed: list[BlockIdentity] = []
-
-        def visit(node: PrefixNode) -> None:
-            for child in tuple(node.children.values()):
-                visit(child)
-            removed.append(node.identity)
-
-        for roots in tuple(self._roots.values()):
-            for root in tuple(roots.values()):
-                visit(root)
+        removed = tuple(self._nodes_by_identity)
         self._roots.clear()
         self._nodes_by_identity.clear()
         self._eviction_heap.clear()
-        return tuple(removed)
+        return removed
 
     @property
     def entries(self) -> tuple[PrefixNode, ...]:
@@ -257,13 +230,9 @@ class CompletedPrefixTree:
 
     @property
     def evictable_entries(self) -> tuple[PrefixNode, ...]:
+        leaves = (node for node in self._nodes_by_identity.values() if not node.children)
         return tuple(sorted(
-            (node for node in self._nodes_by_identity.values() if not node.children),
-            key=lambda node: (
-                node.last_access,
-                node.block_id,
-                node.block_generation,
-            ),
+            leaves, key=lambda node: (node.last_access, *node.identity)
         ))
 
     def _touch(self, node: PrefixNode) -> None:
@@ -275,13 +244,7 @@ class CompletedPrefixTree:
         self._heap_serial += 1
         heapq.heappush(
             self._eviction_heap,
-            (
-                node.last_access,
-                self._heap_serial,
-                node.block_id,
-                node.block_generation,
-                node,
-            ),
+            (node.last_access, self._heap_serial, node),
         )
 
     def check_invariants(self, generation_of: Callable[[int], int]) -> bool:
@@ -315,21 +278,13 @@ class CompletedPrefixTree:
         return True
 
 
+@dataclass(slots=True)
 class PrefixBlock:
-    __slots__ = (
-        "block_id",
-        "generation",
-        "sequence_ref_count",
-        "cache_ref_count",
-        "pin_ref_count",
-    )
-
-    def __init__(self, block_id: int):
-        self.block_id = block_id
-        self.generation = 0
-        self.sequence_ref_count = 0
-        self.cache_ref_count = 0
-        self.pin_ref_count = 0
+    block_id: int
+    generation: int = 0
+    sequence_ref_count: int = 0
+    cache_ref_count: int = 0
+    pin_ref_count: int = 0
 
     @property
     def ref_count(self) -> int:
@@ -368,7 +323,6 @@ class PrefixBlockManager:
         self.namespace_getter = namespace_getter
         self._cow_ids = count(1)
         self._pending_cows: dict[int, _COWTransaction] = {}
-        self._cow_by_sequence: dict[int, int] = {}
 
     def _namespace(self, seq: Sequence) -> Hashable | None:
         if self.namespace_getter is not None:
@@ -394,50 +348,33 @@ class PrefixBlockManager:
         self.used_block_ids.add(block_id)
         return block_id
 
-    def _add_sequence_ref(self, block_id: int) -> None:
+    def _retain(
+        self,
+        block_id: int,
+        ref_name: str,
+        generation: int | None = None,
+    ) -> None:
         block = self.blocks[block_id]
+        if generation is not None and block.generation != generation:
+            raise RuntimeError("cannot retain a stale physical generation")
         if block.ref_count == 0:
             self.free_block_ids.remove(block_id)
             self.used_block_ids.add(block_id)
-        block.sequence_ref_count += 1
+        setattr(block, ref_name, getattr(block, ref_name) + 1)
 
-    def _add_cache_ref(self, block_id: int, generation: int) -> None:
+    def _release(
+        self,
+        block_id: int,
+        ref_name: str,
+        generation: int | None = None,
+    ) -> None:
         block = self.blocks[block_id]
-        if block.generation != generation:
-            raise RuntimeError("cannot pin a stale physical generation")
-        if block.ref_count == 0:
-            self.free_block_ids.remove(block_id)
-            self.used_block_ids.add(block_id)
-        block.cache_ref_count += 1
-
-    def _add_pin_ref(self, block_id: int, generation: int) -> None:
-        block = self.blocks[block_id]
-        if block.generation != generation:
-            raise RuntimeError("cannot pin a stale physical generation")
-        if block.ref_count == 0:
-            self.free_block_ids.remove(block_id)
-            self.used_block_ids.add(block_id)
-        block.pin_ref_count += 1
-
-    def _release_sequence_ref(self, block_id: int) -> None:
-        block = self.blocks[block_id]
-        if block.sequence_ref_count <= 0:
-            raise RuntimeError(f"block {block_id} has no Sequence reference")
-        block.sequence_ref_count -= 1
-        self._release_if_unreferenced(block)
-
-    def _release_cache_ref(self, block_id: int, generation: int) -> None:
-        block = self.blocks[block_id]
-        if block.generation != generation or block.cache_ref_count <= 0:
-            raise RuntimeError("invalid cache residency release")
-        block.cache_ref_count -= 1
-        self._release_if_unreferenced(block)
-
-    def _release_pin_ref(self, block_id: int, generation: int) -> None:
-        block = self.blocks[block_id]
-        if block.generation != generation or block.pin_ref_count <= 0:
-            raise RuntimeError("invalid COW source-pin release")
-        block.pin_ref_count -= 1
+        if generation is not None and block.generation != generation:
+            raise RuntimeError("cannot release a stale physical generation")
+        count = getattr(block, ref_name)
+        if count <= 0:
+            raise RuntimeError(f"block {block_id} has no {ref_name} reference")
+        setattr(block, ref_name, count - 1)
         self._release_if_unreferenced(block)
 
     def _release_if_unreferenced(self, block: PrefixBlock) -> None:
@@ -449,39 +386,30 @@ class PrefixBlockManager:
         self.used_block_ids.remove(block.block_id)
         self.free_block_ids.append(block.block_id)
 
-    def _match(self, seq: Sequence) -> tuple[list[int], int]:
-        return self.prefix_tree.match(
-            seq.prompt_token_ids,
-            self._namespace(seq),
-            self._generation_of,
-        )
-
-    def prefix_match(self, seq: Sequence, *, touch: bool = False) -> PrefixMatch:
+    def _match(
+        self, seq: Sequence, *, touch: bool = True
+    ) -> tuple[tuple[BlockIdentity, ...], int]:
         block_ids, matched_tokens = self.prefix_tree.match(
             seq.prompt_token_ids,
             self._namespace(seq),
             self._generation_of,
             touch=touch,
         )
-        return PrefixMatch(
-            tuple(
-                (block_id, self.blocks[block_id].generation)
-                for block_id in block_ids
-            ),
+        return (
+            tuple((block_id, self.blocks[block_id].generation) for block_id in block_ids),
             matched_tokens,
-            self.block_size,
         )
 
     def can_allocate(self, seq: Sequence) -> int:
-        match = self.prefix_match(seq, touch=True)
-        new_blocks = seq.num_blocks - match.full_block_count
+        identities, matched_tokens = self._match(seq)
+        full_blocks = matched_tokens // self.block_size
+        new_blocks = seq.num_blocks - full_blocks
         if new_blocks < 0:
             raise RuntimeError("matched prefix exceeds the request block count")
-        protected = set(match.block_identities)
-        self.evict_cached_blocks_until_free(new_blocks, protected=protected)
+        self.evict_cached_blocks_until_free(new_blocks, protected=set(identities))
         if len(self.free_block_ids) < new_blocks:
             return -1
-        return match.full_block_count
+        return full_blocks
 
     def allocate(
         self,
@@ -490,21 +418,21 @@ class PrefixBlockManager:
     ) -> COWAction | None:
         if seq.block_table:
             raise RuntimeError("Sequence already owns a block table")
-        if seq.seq_id in self._cow_by_sequence:
+        if seq.seq_id in self._pending_cows:
             raise RuntimeError("Sequence already has a pending COW transaction")
-        match = self.prefix_match(seq, touch=True)
-        if match.full_block_count != num_cached_blocks:
+        identities, matched_tokens = self._match(seq)
+        full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
+        if full_blocks != num_cached_blocks:
             raise RuntimeError("prefix match changed between can_allocate and allocate")
-        direct_identities = match.block_identities[:num_cached_blocks]
+        direct_identities = identities[:num_cached_blocks]
         direct_blocks = [identity[0] for identity in direct_identities]
         partial_identity = (
-            match.block_identities[num_cached_blocks]
-            if match.partial_tokens
+            identities[num_cached_blocks]
+            if partial_tokens
             else None
         )
         new_count = seq.num_blocks - num_cached_blocks
-        protected = set(match.block_identities)
-        self.evict_cached_blocks_until_free(new_count, protected=protected)
+        self.evict_cached_blocks_until_free(new_count, protected=set(identities))
         if len(self.free_block_ids) < new_count:
             raise RuntimeError("no free KV cache blocks available")
 
@@ -513,20 +441,24 @@ class PrefixBlockManager:
         source_pinned = False
         try:
             for block_id in direct_blocks:
-                self._add_sequence_ref(block_id)
+                self._retain(block_id, "sequence_ref_count")
                 acquired_cached.append(block_id)
             if partial_identity is not None:
-                self._add_pin_ref(*partial_identity)
+                self._retain(
+                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                )
                 source_pinned = True
             for _ in range(new_count):
                 allocated.append(self._allocate_block())
         except BaseException:
             for block_id in reversed(allocated):
-                self._release_sequence_ref(block_id)
+                self._release(block_id, "sequence_ref_count")
             if source_pinned:
-                self._release_pin_ref(*partial_identity)
+                self._release(
+                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                )
             for block_id in reversed(acquired_cached):
-                self._release_sequence_ref(block_id)
+                self._release(block_id, "sequence_ref_count")
             raise
 
         original_cached_tokens = seq.num_cached_tokens
@@ -544,9 +476,9 @@ class PrefixBlockManager:
             logical_block_index=num_cached_blocks,
             source_block_id=partial_identity[0],
             destination_block_id=destination_block_id,
-            valid_tokens=match.partial_tokens,
+            valid_tokens=partial_tokens,
             cached_tokens_before=cached_before,
-            cached_tokens_on_commit=match.matched_tokens,
+            cached_tokens_on_commit=matched_tokens,
             source_generation=partial_identity[1],
             destination_generation=destination.generation,
         )
@@ -556,15 +488,13 @@ class PrefixBlockManager:
             original_cached_tokens,
             len(seq.block_table),
         )
-        self._pending_cows[action.transaction_id] = transaction
-        self._cow_by_sequence[seq.seq_id] = action.transaction_id
+        self._pending_cows[seq.seq_id] = transaction
         return action
 
     def pending_cow(self, seq: Sequence) -> COWAction | None:
-        transaction_id = self._cow_by_sequence.get(seq.seq_id)
-        if transaction_id is None:
+        transaction = self._pending_cows.get(seq.seq_id)
+        if transaction is None:
             return None
-        transaction = self._pending_cows[transaction_id]
         if transaction.sequence is not seq:
             raise RuntimeError("COW Sequence identity does not match its transaction")
         return transaction.action
@@ -577,7 +507,7 @@ class PrefixBlockManager:
         )
 
     def _cow_transaction(self, action: COWAction) -> _COWTransaction:
-        transaction = self._pending_cows.get(action.transaction_id)
+        transaction = self._pending_cows.get(action.sequence_id)
         if transaction is None or transaction.action != action:
             raise RuntimeError("COW transaction is not pending")
         return transaction
@@ -612,13 +542,13 @@ class PrefixBlockManager:
     def commit_cow(self, action: COWAction) -> None:
         transaction = self._cow_transaction(action)
         self.validate_cow(action)
-        self._release_pin_ref(
+        self._release(
             action.source_block_id,
+            "pin_ref_count",
             action.source_generation,
         )
         transaction.sequence.num_cached_tokens = action.cached_tokens_on_commit
-        del self._pending_cows[action.transaction_id]
-        del self._cow_by_sequence[action.sequence_id]
+        del self._pending_cows[action.sequence_id]
 
     def rollback_cow(self, action: COWAction) -> None:
         transaction = self._cow_transaction(action)
@@ -632,13 +562,13 @@ class PrefixBlockManager:
         seq.block_table.clear()
         seq.num_cached_tokens = transaction.original_cached_tokens
         for block_id in reversed(provisional_blocks):
-            self._release_sequence_ref(block_id)
-        self._release_pin_ref(
+            self._release(block_id, "sequence_ref_count")
+        self._release(
             action.source_block_id,
+            "pin_ref_count",
             action.source_generation,
         )
-        del self._pending_cows[action.transaction_id]
-        del self._cow_by_sequence[action.sequence_id]
+        del self._pending_cows[action.sequence_id]
 
     def copy_cow_or_rollback(
         self,
@@ -668,7 +598,7 @@ class PrefixBlockManager:
             if self.blocks[block_id].sequence_ref_count < count:
                 raise RuntimeError("Sequence block table has an invalid reference")
         for block_id in reversed(seq.block_table):
-            self._release_sequence_ref(block_id)
+            self._release(block_id, "sequence_ref_count")
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
@@ -688,17 +618,10 @@ class PrefixBlockManager:
             seq.num_prompt_tokens,
             seq.num_cached_tokens + seq.num_scheduled_tokens,
         )
-        full_blocks = computed_prompt_tokens // self.block_size
-        if full_blocks <= 0:
-            return
-        added = self.prefix_tree.publish(
-            seq.prompt_token_ids[:full_blocks * self.block_size],
-            seq.block_table[:full_blocks],
-            self._namespace(seq),
-            self._generation_of,
+        self.publish_computed_prefix(
+            seq,
+            computed_prompt_tokens // self.block_size * self.block_size,
         )
-        for block_id, generation in added:
-            self._add_cache_ref(block_id, generation)
 
     def publish_computed_prefix(
         self,
@@ -726,7 +649,7 @@ class PrefixBlockManager:
             self._generation_of,
         )
         for block_id, generation in added:
-            self._add_cache_ref(block_id, generation)
+            self._retain(block_id, "cache_ref_count", generation)
 
     def cached_prefix_tokens(
         self,
@@ -766,7 +689,7 @@ class PrefixBlockManager:
     def clear_prefix_cache(self) -> int:
         removed = self.prefix_tree.clear()
         for block_id, generation in removed:
-            self._release_cache_ref(block_id, generation)
+            self._release(block_id, "cache_ref_count", generation)
         return len(removed)
 
     def evict_cached_blocks_until_free(
@@ -777,12 +700,12 @@ class PrefixBlockManager:
     ) -> int:
         target = min(max(free_blocks, 0), len(self.blocks))
         evicted = 0
-        while len(self.free_block_ids) < target and self.prefix_tree.entries:
+        while len(self.free_block_ids) < target:
             try:
                 block_id, generation = self.prefix_tree.evict_leaf(protected)
             except RuntimeError:
                 break
-            self._release_cache_ref(block_id, generation)
+            self._release(block_id, "cache_ref_count", generation)
             evicted += 1
         return evicted
 
@@ -825,11 +748,9 @@ class PrefixBlockManager:
                 for block_id in seq.block_table:
                     assert block_id in self.used_block_ids
 
-        assert set(self._cow_by_sequence.values()) == set(self._pending_cows)
-        for transaction_id, transaction in self._pending_cows.items():
+        for sequence_id, transaction in self._pending_cows.items():
             action = transaction.action
-            assert action.transaction_id == transaction_id
-            assert self._cow_by_sequence[action.sequence_id] == transaction_id
+            assert action.sequence_id == sequence_id
             assert transaction.sequence.seq_id == action.sequence_id
             assert len(transaction.sequence.block_table) == (
                 transaction.provisional_table_length

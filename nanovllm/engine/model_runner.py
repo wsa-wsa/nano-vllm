@@ -161,6 +161,12 @@ class ModelRunner:
         return block_tables
 
     @staticmethod
+    def _to_cuda(values, dtype):
+        return torch.tensor(values, dtype=dtype, pin_memory=True).cuda(
+            non_blocking=True
+        )
+
+    @staticmethod
     def _default_cow_copy(kv_cache: torch.Tensor, action: COWAction):
         """Enqueue all-layer K/V COW on PyTorch's current CUDA stream."""
 
@@ -322,13 +328,9 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
-    def prepare_scheduled_prefill(self, batch: SchedulerBatch):
+    def _prepare_scheduled(self, batch: SchedulerBatch, paged: bool):
         input_ids = []
         positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
-        max_seqlen_q = 0
-        max_seqlen_k = 0
         slot_mapping = []
         valid_tables = []
         for plan in batch.sequences:
@@ -338,120 +340,64 @@ class ModelRunner:
                 raise ValueError("scheduled query span is unavailable on the Sequence")
             input_ids.extend(query_tokens)
             positions.extend(range(plan.query_start, query_end))
-            cu_seqlens_q.append(
-                cu_seqlens_q[-1] + plan.query_token_count
-            )
-            cu_seqlens_k.append(cu_seqlens_k[-1] + plan.kv_context_len)
-            max_seqlen_q = max(max_seqlen_q, plan.query_token_count)
-            max_seqlen_k = max(max_seqlen_k, plan.kv_context_len)
             slot_mapping.extend(plan.slot_mapping)
             valid_tables.append(plan.valid_block_ids)
 
-        input_ids = torch.tensor(
-            input_ids, dtype=torch.int64, pin_memory=True
-        ).cuda(non_blocking=True)
-        positions = torch.tensor(
-            positions, dtype=torch.int64, pin_memory=True
-        ).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(
-            cu_seqlens_q, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(
-            cu_seqlens_k, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        sample_indices = torch.tensor(
+        input_ids = self._to_cuda(input_ids, torch.int64)
+        positions = self._to_cuda(positions, torch.int64)
+        slot_mapping = self._to_cuda(slot_mapping, torch.int32)
+        sample_indices = self._to_cuda(
             [target.query_row for target in batch.sample_targets],
-            dtype=torch.int64,
-            pin_memory=True,
-        ).cuda(non_blocking=True)
+            torch.int64,
+        )
+        if paged:
+            context_lens = self._to_cuda(
+                [plan.kv_context_len for plan in batch.sequences], torch.int32
+            )
+            set_context(
+                False,
+                slot_mapping=slot_mapping,
+                context_lens=context_lens,
+                block_tables=self.stage_block_tables(valid_tables),
+                sample_indices=sample_indices,
+            )
+            return input_ids, positions
+
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        for plan in batch.sequences:
+            cu_seqlens_q.append(cu_seqlens_q[-1] + plan.query_token_count)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + plan.kv_context_len)
         has_paged_context = any(
             plan.query_start > 0
             or plan.kv_context_len > plan.query_token_count
             or not plan.write_kv
             for plan in batch.sequences
         )
-        block_tables = (
-            self.stage_block_tables(valid_tables)
-            if has_paged_context
-            else None
-        )
         set_context(
             True,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
+            self._to_cuda(cu_seqlens_q, torch.int32),
+            self._to_cuda(cu_seqlens_k, torch.int32),
+            max(plan.query_token_count for plan in batch.sequences),
+            max(plan.kv_context_len for plan in batch.sequences),
             slot_mapping,
             None,
-            block_tables,
+            self.stage_block_tables(valid_tables) if has_paged_context else None,
             sample_indices,
         )
         return input_ids, positions
 
+    def prepare_scheduled_prefill(self, batch: SchedulerBatch):
+        return self._prepare_scheduled(batch, False)
+
     def prepare_scheduled_decode(self, batch: SchedulerBatch):
-        """Prepare any homogeneous one-query-token batch for paged attention.
-
-        Besides ordinary Decode batches, a Prefix/COW follower often has only
-        its final Prompt token left.  Its attention contract is identical to a
-        decode token once the COW actions have materialized the cached prefix:
-        store the current K/V, then attend over the complete paged context.
-        Keeping the scheduler phase unchanged preserves Prefill accounting and
-        commit semantics while avoiding the launch-heavy varlen Prefill path.
-        """
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        valid_tables = []
-        for plan in batch.sequences:
-            query_end = plan.query_end
-            query_tokens = plan.sequence[plan.query_start:query_end]
-            if len(query_tokens) != 1:
-                raise ValueError("decode requires one available query token")
-            input_ids.extend(query_tokens)
-            positions.append(plan.query_start)
-            slot_mapping.extend(plan.slot_mapping)
-            context_lens.append(plan.kv_context_len)
-            valid_tables.append(plan.valid_block_ids)
-
-        input_ids = torch.tensor(
-            input_ids, dtype=torch.int64, pin_memory=True
-        ).cuda(non_blocking=True)
-        positions = torch.tensor(
-            positions, dtype=torch.int64, pin_memory=True
-        ).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        context_lens = torch.tensor(
-            context_lens, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        sample_indices = torch.tensor(
-            [target.query_row for target in batch.sample_targets],
-            dtype=torch.int64,
-            pin_memory=True,
-        ).cuda(non_blocking=True)
-        block_tables = self.stage_block_tables(valid_tables)
-        set_context(
-            False,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            sample_indices=sample_indices,
-        )
-        return input_ids, positions
+        return self._prepare_scheduled(batch, True)
 
     def prepare_scheduled_sample(self, batch: SchedulerBatch):
-        temperatures = [
-            batch.sequences[target.sequence_index].sequence.temperature
+        return self.prepare_sample([
+            batch.sequences[target.sequence_index].sequence
             for target in batch.sample_targets
-        ]
-        return torch.tensor(
-            temperatures, dtype=torch.float32, pin_memory=True
-        ).cuda(non_blocking=True)
+        ])
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
@@ -496,16 +442,7 @@ class ModelRunner:
         try:
             if self._can_use_legacy_prefill_fast_path(batch):
                 sequences = [plan.sequence for plan in batch.sequences]
-                input_ids, positions = self.prepare_prefill(sequences)
-                temperatures = (
-                    self.prepare_sample(sequences) if self.rank == 0 else None
-                )
-                logits = self.run_model(input_ids, positions, True)
-                token_ids = (
-                    self.sampler(logits, temperatures).tolist()
-                    if self.rank == 0
-                    else ()
-                )
+                token_ids = self.run(sequences, True)
                 samples = tuple(
                     (plan.sequence_id, int(token_id))
                     for plan, token_id in zip(batch.sequences, token_ids)
