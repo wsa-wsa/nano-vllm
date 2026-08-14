@@ -11,7 +11,6 @@ class PrefixRequest:
     request_id: Hashable
     namespace: Hashable
     prompt_token_ids: tuple[int, ...]
-    computed_tokens: int = 0
     cached_tokens: int = 0
 
 
@@ -19,7 +18,6 @@ class PrefixRequest:
 class FollowerDeferral:
     follower_id: Hashable
     producer_id: Hashable
-    namespace: Hashable
     shared_prefix: tuple[int, ...]
 
     @property
@@ -49,14 +47,6 @@ class PrefixCoalescer:
         self._deferrals: dict[Hashable, FollowerDeferral] = {}
         self._published_tokens: dict[Hashable, int] = {}
 
-    @property
-    def enabled(self) -> bool:
-        return self.min_prefix_tokens > 0
-
-    def reset(self) -> None:
-        self._deferrals.clear()
-        self._published_tokens.clear()
-
     def discard(self, request_id: Hashable) -> None:
         self._deferrals.pop(request_id, None)
         for follower_id, item in tuple(self._deferrals.items()):
@@ -76,7 +66,7 @@ class PrefixCoalescer:
             if item.producer_id not in active_ids:
                 del self._deferrals[follower_id]
 
-        if not self.enabled or max_admissions <= 0:
+        if not self.min_prefix_tokens or max_admissions <= 0:
             admitted = ready[:max(0, max_admissions)]
             for item in admitted:
                 self._deferrals.pop(item.request_id, None)
@@ -106,7 +96,6 @@ class PrefixCoalescer:
             decision = FollowerDeferral(
                 item.request_id,
                 producer.request_id,
-                item.namespace,
                 item.prompt_token_ids[:common],
             )
             self._deferrals[item.request_id] = decision
@@ -207,16 +196,12 @@ class PrefixCoalescer:
         )
         kept_followers = {item.follower_id for item in kept}
         raw_followers = {item.follower_id for item in decisions}
-        admitted_ids = {item.request_id for item in admitted}
+        rejected_ids = raw_followers - kept_followers
         for item in ready:
             if item.request_id not in kept_followers:
                 self._deferrals.pop(item.request_id, None)
-            if (
-                item.request_id in raw_followers
-                and item.request_id not in kept_followers
-                and len(admitted) < max_admissions
-            ):
+            if item.request_id in rejected_ids and len(admitted) < max_admissions:
                 admitted.append(item)
-                admitted_ids.add(item.request_id)
+        admitted_ids = {item.request_id for item in admitted}
         remaining = tuple(item for item in ready if item.request_id not in admitted_ids)
         return AdmissionPlan(tuple(admitted), remaining, kept)

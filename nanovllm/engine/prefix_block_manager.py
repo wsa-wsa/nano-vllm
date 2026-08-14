@@ -19,7 +19,6 @@ class _COWTransaction:
     action: COWAction
     sequence: Sequence
     original_cached_tokens: int
-    provisional_table_length: int
 
 
 @dataclass(eq=False, slots=True)
@@ -279,7 +278,7 @@ class CompletedPrefixTree:
 
 
 @dataclass(slots=True)
-class PrefixBlock:
+class CacheBlock:
     block_id: int
     generation: int = 0
     sequence_ref_count: int = 0
@@ -315,9 +314,8 @@ class PrefixBlockManager:
         if block_size <= 0:
             raise ValueError("block_size must be positive")
         self.block_size = block_size
-        self.blocks = [PrefixBlock(block_id) for block_id in range(num_blocks)]
+        self.blocks = [CacheBlock(block_id) for block_id in range(num_blocks)]
         self.free_block_ids: deque[int] = deque(range(num_blocks))
-        self.used_block_ids: set[int] = set()
         self.prefix_tree = CompletedPrefixTree(block_size)
         self.default_namespace = default_namespace
         self.namespace_getter = namespace_getter
@@ -345,7 +343,6 @@ class PrefixBlockManager:
             self.prefix_tree.discard_identity(old_identity)
         block.generation += 1
         block.sequence_ref_count = 1
-        self.used_block_ids.add(block_id)
         return block_id
 
     def _retain(
@@ -359,7 +356,6 @@ class PrefixBlockManager:
             raise RuntimeError("cannot retain a stale physical generation")
         if block.ref_count == 0:
             self.free_block_ids.remove(block_id)
-            self.used_block_ids.add(block_id)
         setattr(block, ref_name, getattr(block, ref_name) + 1)
 
     def _release(
@@ -377,14 +373,19 @@ class PrefixBlockManager:
         setattr(block, ref_name, count - 1)
         self._release_if_unreferenced(block)
 
-    def _release_if_unreferenced(self, block: PrefixBlock) -> None:
+    def _release_if_unreferenced(self, block: CacheBlock) -> None:
         if block.ref_count:
             return
         identity = block.block_id, block.generation
         if self.prefix_tree.contains_identity(identity):
             self.prefix_tree.discard_identity(identity)
-        self.used_block_ids.remove(block.block_id)
         self.free_block_ids.append(block.block_id)
+
+    @property
+    def used_block_ids(self) -> set[int]:
+        """Derive residency from references instead of storing duplicate state."""
+
+        return {block.block_id for block in self.blocks if block.ref_count}
 
     def _match(
         self, seq: Sequence, *, touch: bool = True
@@ -486,7 +487,6 @@ class PrefixBlockManager:
             action,
             seq,
             original_cached_tokens,
-            len(seq.block_table),
         )
         self._pending_cows[seq.seq_id] = transaction
         return action
@@ -517,7 +517,7 @@ class PrefixBlockManager:
         seq = transaction.sequence
         if seq.seq_id != action.sequence_id:
             raise RuntimeError("COW action belongs to another Sequence")
-        if len(seq.block_table) != transaction.provisional_table_length:
+        if len(seq.block_table) != seq.num_blocks:
             raise RuntimeError("provisional COW block table changed")
         if (
             action.logical_block_index >= len(seq.block_table)
@@ -554,15 +554,8 @@ class PrefixBlockManager:
         transaction = self._cow_transaction(action)
         self.validate_cow(action)
         seq = transaction.sequence
-        required = Counter(seq.block_table)
-        for block_id, required_refs in required.items():
-            if self.blocks[block_id].sequence_ref_count < required_refs:
-                raise RuntimeError("cannot roll back invalid COW Sequence references")
-        provisional_blocks = tuple(seq.block_table)
-        seq.block_table.clear()
+        self._release_sequence_blocks(seq)
         seq.num_cached_tokens = transaction.original_cached_tokens
-        for block_id in reversed(provisional_blocks):
-            self._release(block_id, "sequence_ref_count")
         self._release(
             action.source_block_id,
             "pin_ref_count",
@@ -593,14 +586,18 @@ class PrefixBlockManager:
         if action is not None:
             self.rollback_cow(action)
             return
+        self._release_sequence_blocks(seq)
+        seq.num_cached_tokens = 0
+
+    def _release_sequence_blocks(self, seq: Sequence) -> None:
         required = Counter(seq.block_table)
         for block_id, count in required.items():
             if self.blocks[block_id].sequence_ref_count < count:
                 raise RuntimeError("Sequence block table has an invalid reference")
-        for block_id in reversed(seq.block_table):
-            self._release(block_id, "sequence_ref_count")
-        seq.num_cached_tokens = 0
+        block_ids = tuple(seq.block_table)
         seq.block_table.clear()
+        for block_id in reversed(block_ids):
+            self._release(block_id, "sequence_ref_count")
 
     def can_append(self, seq: Sequence) -> bool:
         needs_block = len(seq) % self.block_size == 1
@@ -712,11 +709,7 @@ class PrefixBlockManager:
     def check_invariants(self, seqs: Iterable[Sequence] = ()) -> bool:
         free_list = list(self.free_block_ids)
         free = set(free_list)
-        all_ids = set(range(len(self.blocks)))
         assert len(free_list) == len(free)
-        assert free.isdisjoint(self.used_block_ids)
-        assert free | self.used_block_ids == all_ids
-
         tree_cache_refs = Counter(
             node.block_id for node in self.prefix_tree.entries
         )
@@ -726,14 +719,9 @@ class PrefixBlockManager:
         )
         for block in self.blocks:
             assert block.sequence_ref_count >= 0
-            assert block.cache_ref_count >= 0
-            assert block.pin_ref_count >= 0
             assert block.cache_ref_count == tree_cache_refs[block.block_id]
             assert block.pin_ref_count == transaction_pins[block.block_id]
-            if block.block_id in free:
-                assert block.ref_count == 0
-            else:
-                assert block.ref_count > 0
+            assert (block.block_id in free) == (block.ref_count == 0)
 
         seqs = tuple(seqs)
         if seqs:
@@ -744,30 +732,9 @@ class PrefixBlockManager:
             )
             for block in self.blocks:
                 assert block.sequence_ref_count >= sequence_refs[block.block_id]
-            for seq in seqs:
-                for block_id in seq.block_table:
-                    assert block_id in self.used_block_ids
 
-        for sequence_id, transaction in self._pending_cows.items():
-            action = transaction.action
-            assert action.sequence_id == sequence_id
-            assert transaction.sequence.seq_id == action.sequence_id
-            assert len(transaction.sequence.block_table) == (
-                transaction.provisional_table_length
-            )
-            assert (
-                transaction.sequence.block_table[action.logical_block_index]
-                == action.destination_block_id
-            )
-            assert self.blocks[action.source_block_id].generation == (
-                action.source_generation
-            )
-            assert self.blocks[action.destination_block_id].generation == (
-                action.destination_generation
-            )
-            assert transaction.sequence.num_cached_tokens == (
-                action.cached_tokens_before
-            )
+        for transaction in self._pending_cows.values():
+            self.validate_cow(transaction.action)
 
         self.prefix_tree.check_invariants(self._generation_of)
         return True

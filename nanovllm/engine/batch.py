@@ -51,16 +51,8 @@ class ScheduledSequence:
         return self.sequence.seq_id
 
     @property
-    def query_end(self) -> int:
-        return self.query_start + self.query_token_count
-
-    @property
     def query_token_count(self) -> int:
         return len(self.slot_mapping)
-
-    @property
-    def kv_context_len(self) -> int:
-        return self.cached_tokens_after
 
     @property
     def write_kv(self) -> bool:
@@ -74,16 +66,12 @@ class ScheduledSequence:
         block_size: int,
         query_start: int,
         query_token_count: int,
-        kv_context_len: int,
-        cached_tokens_before: int,
         cached_tokens_after: int,
         write_kv: bool = True,
     ) -> ScheduledSequence:
         """Build the effective pages and KV slots from the sole table owner."""
 
-        if kv_context_len != cached_tokens_after:
-            raise ValueError("KV context and computed frontier must agree")
-        num_pages = (kv_context_len + block_size - 1) // block_size
+        num_pages = (cached_tokens_after + block_size - 1) // block_size
         pages = tuple(sequence.block_table[:num_pages])
         if len(pages) != num_pages:
             raise RuntimeError("Sequence does not own every effective KV page")
@@ -126,25 +114,17 @@ class SchedulerBatch:
 
 @dataclass(frozen=True, slots=True)
 class SchedulerOutput:
-    step_id: int
     batches: tuple[SchedulerBatch, ...]
 
     @property
     def num_query_tokens(self) -> int:
-        return sum(
-            plan.query_token_count
-            for batch in self.batches
-            for plan in batch.sequences
-        )
+        return sum(plan.query_token_count for batch in self.batches
+                   for plan in batch.sequences)
 
     @property
     def num_prefill_query_tokens(self) -> int:
-        return sum(
-            plan.query_token_count
-            for batch in self.batches
-            if batch.is_prefill
-            for plan in batch.sequences
-        )
+        return sum(plan.query_token_count for batch in self.batches if batch.is_prefill
+                   for plan in batch.sequences)
 
     @property
     def num_sequences(self) -> int:

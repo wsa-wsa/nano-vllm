@@ -1,5 +1,4 @@
 import pickle
-from types import TracebackType
 
 import torch
 import torch.distributed as dist
@@ -12,6 +11,8 @@ from nanovllm.engine.batch import (
     COWAction,
     KVBlockCopyAdapter,
     RunnerOutput,
+    SampleTarget,
+    ScheduledSequence,
     SchedulerBatch,
 )
 from nanovllm.engine.sequence import Sequence
@@ -34,7 +35,6 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        self.enable_prefix_cache = config.enable_prefix_cache
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -137,20 +137,6 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
-    def prepare_block_tables(
-        self,
-        seqs: list[Sequence],
-        context_lens: list[int] | None = None,
-    ):
-        if context_lens is None:
-            valid_tables = [seq.block_table for seq in seqs]
-        else:
-            valid_tables = [
-                seq.block_table[:(context_len + self.block_size - 1) // self.block_size]
-                for seq, context_len in zip(seqs, context_lens)
-            ]
-        return self.stage_block_tables(valid_tables)
-
     def stage_block_tables(self, valid_tables):
         max_len = max(len(block_table) for block_table in valid_tables)
         block_tables = [
@@ -181,19 +167,7 @@ class ModelRunner:
         actions: tuple[COWAction, ...] | list[COWAction],
         copy_adapter: KVBlockCopyAdapter | None = None,
     ) -> tuple[int, ...]:
-        """Copy provisional COW pages before their first forward access.
-
-        Default copies are enqueued on the same current stream used by the
-        following model forward and therefore require no device synchronize.
-        An injected adapter may return a completion object with ``wait()``;
-        every such completion is waited before the caller may start forward.
-        An adapter that uses another stream must return such a completion and
-        report asynchronous failure from ``wait()``; it must not raise after
-        enqueueing work whose lifetime cannot otherwise be drained. Any copy
-        or wait exception is propagated only after all returned completions
-        have been drained, so scheduler rollback cannot recycle pages that an
-        earlier asynchronous copy still accesses.
-        """
+        """Copy COW pages and drain all async completions before return/raise."""
 
         adapter = (
             copy_adapter
@@ -215,12 +189,12 @@ class ModelRunner:
                 raise IndexError("COW block ID is outside the KV cache")
 
         completions = []
-        first_failure: tuple[BaseException, TracebackType | None] | None = None
+        first_failure: BaseException | None = None
         for action in actions:
             try:
                 completion = adapter(self.kv_cache, action)
             except BaseException as exc:
-                first_failure = exc, exc.__traceback__
+                first_failure = exc
                 break
             if completion is not None:
                 completions.append(completion)
@@ -232,101 +206,47 @@ class ModelRunner:
                 wait()
             except BaseException as exc:
                 if first_failure is None:
-                    first_failure = exc, exc.__traceback__
+                    first_failure = exc
                 else:
-                    first_failure[0].add_note(
+                    first_failure.add_note(
                         f"additional COW completion failure while draining: {exc!r}"
                     )
         if first_failure is not None:
-            error, traceback = first_failure
-            raise error.with_traceback(traceback)
+            raise first_failure
         return tuple(action.transaction_id for action in actions)
 
     def prepare_prefill(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
-        max_seqlen_q = 0
-        max_seqlen_k = 0
-        slot_mapping = []
-        block_tables = None
-        context_lens = []
-        has_paged_context = False
-        for seq in seqs:
-            full_cache_hit = (
-                self.enable_prefix_cache
-                and seq.num_scheduled_tokens == 0
-                and seq.num_cached_tokens == seq.num_tokens
-                and bool(seq.block_table)
-            )
-            if full_cache_hit:
-                start = seq.num_tokens - 1
-                seqlen_q = 1
-                end = seq.num_tokens
-            else:
-                start = seq.num_cached_tokens
-                seqlen_q = seq.num_scheduled_tokens
-                end = start + seqlen_q
-            seqlen_k = end
-            context_lens.append(seqlen_k)
-            input_ids.extend(seq[start:end])
-            positions.extend(range(start, end))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
-            max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:    # warmup
-                continue
-            if full_cache_hit:
-                slot_mapping.append(-1)
-                has_paged_context = True
-                continue
-            start_block = start // self.block_size
-            end_block = (end + self.block_size - 1) // self.block_size
-            for i in range(start_block, end_block):
-                slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
-                    slot_start += start % self.block_size
-                if i != end_block - 1:
-                    slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
-                slot_mapping.extend(range(slot_start, slot_end))
-            has_paged_context |= seqlen_k > seqlen_q
-        if has_paged_context:    # prefix cache
-            block_tables = self.prepare_block_tables(
-                seqs,
-                context_lens if self.enable_prefix_cache else None,
-            )
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
-        return input_ids, positions
+        return self._prepare_scheduled(self._legacy_batch(seqs, True), False)
 
     def prepare_decode(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens_list = []
+        return self._prepare_scheduled(self._legacy_batch(seqs, False), True)
+
+    def _legacy_batch(self, seqs: list[Sequence], is_prefill: bool) -> SchedulerBatch:
+        """Adapt Legacy sequences to the shared execution snapshot."""
+
+        plans, targets = [], []
+        query_row = 0
         for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens_list.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(
-            seqs,
-            context_lens_list if self.enable_prefix_cache else None,
-        )
-        context_lens = torch.tensor(context_lens_list, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
-        return input_ids, positions
+            start = seq.num_cached_tokens if is_prefill else len(seq) - 1
+            count = seq.num_scheduled_tokens if is_prefill else 1
+            cached_after = start + count if is_prefill else len(seq)
+            if seq.block_table:
+                plan = ScheduledSequence.from_sequence(
+                    seq,
+                    block_size=self.block_size,
+                    query_start=start,
+                    query_token_count=count,
+                    cached_tokens_after=cached_after,
+                )
+            else:  # model warmup runs before KV allocation
+                plan = ScheduledSequence(
+                    seq, start, (), (-1,) * count, cached_after
+                )
+            plans.append(plan)
+            targets.append(SampleTarget(len(plans) - 1, query_row + count - 1))
+            query_row += count
+        phase = BatchPhase.FRESH_PREFILL if is_prefill else BatchPhase.DECODE
+        return SchedulerBatch(0, phase, tuple(plans), sample_targets=tuple(targets))
 
     def _prepare_scheduled(self, batch: SchedulerBatch, paged: bool):
         input_ids = []
@@ -334,7 +254,7 @@ class ModelRunner:
         slot_mapping = []
         valid_tables = []
         for plan in batch.sequences:
-            query_end = plan.query_end
+            query_end = plan.query_start + plan.query_token_count
             query_tokens = plan.sequence[plan.query_start:query_end]
             if len(query_tokens) != plan.query_token_count:
                 raise ValueError("scheduled query span is unavailable on the Sequence")
@@ -352,7 +272,7 @@ class ModelRunner:
         )
         if paged:
             context_lens = self._to_cuda(
-                [plan.kv_context_len for plan in batch.sequences], torch.int32
+                [plan.cached_tokens_after for plan in batch.sequences], torch.int32
             )
             set_context(
                 False,
@@ -367,19 +287,18 @@ class ModelRunner:
         cu_seqlens_k = [0]
         for plan in batch.sequences:
             cu_seqlens_q.append(cu_seqlens_q[-1] + plan.query_token_count)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + plan.kv_context_len)
-        has_paged_context = any(
+            cu_seqlens_k.append(cu_seqlens_k[-1] + plan.cached_tokens_after)
+        has_paged_context = any(plan.valid_block_ids and (
             plan.query_start > 0
-            or plan.kv_context_len > plan.query_token_count
+            or plan.cached_tokens_after > plan.query_token_count
             or not plan.write_kv
-            for plan in batch.sequences
-        )
+        ) for plan in batch.sequences)
         set_context(
             True,
             self._to_cuda(cu_seqlens_q, torch.int32),
             self._to_cuda(cu_seqlens_k, torch.int32),
             max(plan.query_token_count for plan in batch.sequences),
-            max(plan.kv_context_len for plan in batch.sequences),
+            max(plan.cached_tokens_after for plan in batch.sequences),
             slot_mapping,
             None,
             self.stage_block_tables(valid_tables) if has_paged_context else None,

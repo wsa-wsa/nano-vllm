@@ -62,7 +62,7 @@ def active_decode(target, prompt, completion):
     return seq
 
 
-class PrefixRegressionTests(unittest.TestCase):
+class PrefixCacheRegressionTests(unittest.TestCase):
     def setUp(self):
         Sequence.block_size = BLOCK_SIZE
 
@@ -84,6 +84,15 @@ class PrefixRegressionTests(unittest.TestCase):
         self.assertFalse(four.deferrals)
         self.assertEqual(len(five.admitted), 1)
         self.assertEqual(len(five.deferrals), 4)
+
+    def test_deferred_follower_does_not_block_unrelated_admission(self):
+        policy = PrefixCoalescer(3)
+        producer = PrefixRequest("producer", "model", (1, 2, 3, 4))
+        follower = PrefixRequest("follower", "model", (1, 2, 3, 9))
+        unrelated = PrefixRequest("unrelated", "model", (7, 8, 9))
+        plan = policy.plan_admissions((follower, unrelated), (producer,), 1)
+        self.assertEqual(tuple(item.request_id for item in plan.admitted), ("unrelated",))
+        self.assertEqual(plan.deferred_ids, {"follower"})
 
     def test_partial_cow_failure_releases_pin_and_private_page(self):
         manager = PrefixBlockManager(3, BLOCK_SIZE)
@@ -139,6 +148,18 @@ class PrefixRegressionTests(unittest.TestCase):
             )
         self.assertEqual(log, ["copy-1", "copy-2", "wait-1", "wait-2"])
 
+    def test_default_cow_copy_preserves_source_and_destination_tail(self):
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.block_size = BLOCK_SIZE
+        runner.kv_cache = torch.full((2, 3, 2, BLOCK_SIZE, 1, 1), -1.0)
+        runner.kv_cache[:, :, 0] = torch.arange(BLOCK_SIZE).reshape(1, 1, -1, 1, 1)
+        source = runner.kv_cache[:, :, 0].clone()
+        action = COWAction(1, 1, 0, 0, 1, 2, 0, 2, 1, 1)
+        self.assertEqual(runner.execute_cow_actions((action,)), (1,))
+        torch.testing.assert_close(runner.kv_cache[:, :, 0], source)
+        torch.testing.assert_close(runner.kv_cache[:, :, 1, :2], source[:, :, :2])
+        self.assertTrue(torch.all(runner.kv_cache[:, :, 1, 2:] == -1))
+
     def test_mixed_schedule_failure_rolls_back_registered_decode(self):
         target = scheduler(total=4, prefill=3, max_sequences=2, blocks=16)
         decode = active_decode(target, [1, 2], 3)
@@ -169,6 +190,23 @@ class PrefixRegressionTests(unittest.TestCase):
         for batch in output.batches:
             target.commit_batch(batch, runner_output(batch))
         self.assertFalse(target._inflight)
+
+    def test_decode_queue_rotates_under_shared_budget(self):
+        target = scheduler(total=2, prefill=2, max_sequences=2)
+        decodes = [
+            active_decode(target, [10 + index], 20 + index)
+            for index in range(3)
+        ]
+        first = target.schedule()
+        first_ids = tuple(plan.sequence_id for plan in first.batches[0].sequences)
+        for batch in first.batches:
+            target.commit_batch(batch, runner_output(batch))
+        second = target.schedule()
+        second_ids = tuple(plan.sequence_id for plan in second.batches[0].sequences)
+        self.assertEqual(first.num_query_tokens, 2)
+        self.assertEqual(second.num_query_tokens, 2)
+        self.assertIn(decodes[2].seq_id, second_ids)
+        self.assertNotEqual(first_ids, second_ids)
 
     def test_generation_invalidates_evicted_prefix(self):
         manager = PrefixBlockManager(1, BLOCK_SIZE)
