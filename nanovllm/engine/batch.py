@@ -30,8 +30,6 @@ class COWAction:
     source_block_id: int
     destination_block_id: int
     valid_tokens: int
-    cached_tokens_before: int
-    cached_tokens_on_commit: int
     source_generation: int
     destination_generation: int
 
@@ -44,7 +42,6 @@ class ScheduledSequence:
     query_start: int
     valid_block_ids: tuple[int, ...]
     slot_mapping: tuple[int, ...]
-    cached_tokens_after: int
 
     @property
     def sequence_id(self) -> int:
@@ -53,6 +50,10 @@ class ScheduledSequence:
     @property
     def query_token_count(self) -> int:
         return len(self.slot_mapping)
+
+    @property
+    def cached_tokens_after(self) -> int:
+        return self.query_start + self.query_token_count
 
     @property
     def write_kv(self) -> bool:
@@ -66,11 +67,11 @@ class ScheduledSequence:
         block_size: int,
         query_start: int,
         query_token_count: int,
-        cached_tokens_after: int,
         write_kv: bool = True,
     ) -> ScheduledSequence:
         """Build the effective pages and KV slots from the sole table owner."""
 
+        cached_tokens_after = query_start + query_token_count
         num_pages = (cached_tokens_after + block_size - 1) // block_size
         pages = tuple(sequence.block_table[:num_pages])
         if len(pages) != num_pages:
@@ -87,7 +88,6 @@ class ScheduledSequence:
             query_start,
             pages,
             slots,
-            cached_tokens_after,
         )
 
 

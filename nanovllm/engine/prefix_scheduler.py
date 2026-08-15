@@ -53,12 +53,10 @@ class PrefixScheduler(Scheduler):
         except BaseException:
             self._single_slot_resume_turn = resume_turn
             for batch in reversed(tuple(self._inflight.values())):
-                if batch.batch_id in self._inflight:
-                    self.rollback_batch(batch)
+                self.rollback_batch(batch)
             raise
 
     def _build_schedule(self) -> SchedulerOutput:
-
         batches: list[SchedulerBatch] = []
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
         if has_fresh:
@@ -77,9 +75,7 @@ class PrefixScheduler(Scheduler):
             if fresh is not None:
                 batches.append(fresh)
         else:
-            has_resume = any(
-                seq.num_completion_tokens > 0 for seq in self.waiting
-            )
+            has_resume = bool(self.waiting)
             decode_token_budget = self.max_num_batched_tokens
             decode_seq_budget = self.max_num_seqs
             resume_only_turn = False
@@ -157,19 +153,19 @@ class PrefixScheduler(Scheduler):
                 action = None
                 allocated_now = False
                 if not seq.block_table:
-                    num_cached_blocks = self.block_manager.can_allocate(seq)
-                    if num_cached_blocks == -1:
-                        continue
                     try:
-                        action = self.block_manager.allocate(seq, num_cached_blocks)
+                        allocated, action = self.block_manager.try_allocate(seq)
                     except BaseException:
                         self.block_manager.deallocate(seq)
                         raise
+                    if not allocated:
+                        continue
                     allocated_now = True
                 provisional.append(seq)
 
                 cached_for_query = (
-                    action.cached_tokens_on_commit
+                    action.logical_block_index * self.block_size
+                    + action.valid_tokens
                     if action is not None
                     else seq.num_cached_tokens
                 )
@@ -202,12 +198,10 @@ class PrefixScheduler(Scheduler):
                     query_start = seq.num_tokens - 1
                     write_kv = False
                     scheduled_tokens = 0
-                    cached_after = seq.num_tokens
                 else:
                     query_start = cached_for_query
                     write_kv = True
                     scheduled_tokens = query_count
-                    cached_after = query_start + query_count
 
                 seq.num_scheduled_tokens = scheduled_tokens
                 plan = ScheduledSequence.from_sequence(
@@ -215,7 +209,6 @@ class PrefixScheduler(Scheduler):
                     block_size=self.block_size,
                     query_start=query_start,
                     query_token_count=query_count,
-                    cached_tokens_after=cached_after,
                     write_kv=write_kv,
                 )
                 plans.append(plan)
@@ -225,11 +218,7 @@ class PrefixScheduler(Scheduler):
                 return None
             return self._register_batch(phase, plans)
         except BaseException:
-            for seq in reversed(provisional):
-                if seq.block_table:
-                    self.block_manager.deallocate(seq)
-                seq.num_scheduled_tokens = 0
-                self.prefix_coalescer.discard(seq.seq_id)
+            self._rollback_sequences(phase, provisional)
             raise
 
     def _schedule_decode(
@@ -248,7 +237,7 @@ class PrefixScheduler(Scheduler):
                     continue
                 if len(plans) >= min(sequence_budget, token_budget):
                     break
-                if not self.block_manager.can_append(seq):
+                if not self.block_manager.try_append(seq):
                     victim = next(
                         (
                             candidate
@@ -261,12 +250,11 @@ class PrefixScheduler(Scheduler):
                     if victim is not None:
                         self.running.remove(victim)
                         self.preempt(victim)
-                    if not self.block_manager.can_append(seq):
+                    if not self.block_manager.try_append(seq):
                         self.running.remove(seq)
                         self.preempt(seq)
                         continue
 
-                self.block_manager.may_append(seq)
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
                 provisional.append(seq)
@@ -275,7 +263,6 @@ class PrefixScheduler(Scheduler):
                     block_size=self.block_size,
                     query_start=seq.num_tokens - 1,
                     query_token_count=1,
-                    cached_tokens_after=seq.num_tokens,
                 )
                 plans.append(plan)
 
@@ -283,12 +270,7 @@ class PrefixScheduler(Scheduler):
                 return None
             return self._register_batch(BatchPhase.DECODE, plans)
         except BaseException:
-            for seq in reversed(provisional):
-                if len(seq) % self.block_size == 1:
-                    if seq in self.running:
-                        self.running.remove(seq)
-                    self.preempt(seq)
-                seq.num_scheduled_tokens = 0
+            self._rollback_sequences(BatchPhase.DECODE, provisional)
             raise
 
     def _register_batch(
@@ -377,7 +359,6 @@ class PrefixScheduler(Scheduler):
             if seq.seq_id in sample_by_sequence:
                 token_id = sample_by_sequence[seq.seq_id]
                 if self.finish_token(seq, token_id):
-                    self.prefix_coalescer.discard(seq.seq_id)
                     finished.append(seq)
 
             if (
@@ -397,18 +378,21 @@ class PrefixScheduler(Scheduler):
 
     def rollback_batch(self, batch: SchedulerBatch) -> None:
         self._get_inflight(batch)
-        for plan in reversed(batch.sequences):
-            seq = plan.sequence
-            if batch.phase is BatchPhase.DECODE:
-                if len(seq) % self.block_size == 1:
-                    if seq in self.running:
-                        self.running.remove(seq)
-                    self.preempt(seq)
-            elif seq.block_table:
+        self._rollback_sequences(
+            batch.phase, (plan.sequence for plan in batch.sequences)
+        )
+        del self._inflight[batch.batch_id]
+
+    def _rollback_sequences(self, phase: BatchPhase, sequences) -> None:
+        for seq in reversed(tuple(sequences)):
+            if phase is BatchPhase.DECODE and len(seq) % self.block_size == 1:
+                if seq in self.running:
+                    self.running.remove(seq)
+                self.preempt(seq)
+            elif phase is not BatchPhase.DECODE and seq.block_table:
                 self.block_manager.deallocate(seq)
             seq.num_scheduled_tokens = 0
             self.prefix_coalescer.discard(seq.seq_id)
-        del self._inflight[batch.batch_id]
 
     def _get_inflight(self, batch: SchedulerBatch) -> SchedulerBatch:
         state = self._inflight.get(batch.batch_id)
@@ -440,23 +424,27 @@ class PrefixScheduler(Scheduler):
                 == (phase is BatchPhase.FRESH_PREFILL)
             )
         )
-        active = tuple(seq for seq in phase_candidates if seq.block_table)
-        ready = tuple(seq for seq in phase_candidates if not seq.block_table)
-        active_views = tuple(self._prefix_request(seq) for seq in active)
-        ready_views = tuple(self._prefix_request(seq) for seq in ready)
-        plan = self.prefix_coalescer.plan_admissions(
+        views = {
+            seq.seq_id: self._prefix_request(seq) for seq in phase_candidates
+        }
+        active_views = tuple(
+            views[seq.seq_id] for seq in phase_candidates if seq.block_table
+        )
+        ready_views = tuple(
+            views[seq.seq_id] for seq in phase_candidates if not seq.block_table
+        )
+        admitted = self.prefix_coalescer.plan_admissions(
             ready_views,
             active_views,
-            max(0, max_admissions - len(active)),
+            max(0, max_admissions - len(active_views)),
         )
-        self.last_coalescing_plan = plan
         eligible_ids = {
             *(item.request_id for item in active_views),
-            *(item.request_id for item in plan.admitted),
+            *(item.request_id for item in admitted),
         }
         ordered = self.prefix_coalescer.order_prefills(
             tuple(
-                self._prefix_request(seq)
+                views[seq.seq_id]
                 for seq in phase_candidates
                 if seq.seq_id in eligible_ids
             )

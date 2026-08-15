@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from collections.abc import Callable, Hashable, Iterable, Sequence as TokenSequence
+from collections.abc import Callable, Hashable, Sequence as TokenSequence
 from dataclasses import dataclass, field
 import heapq
 from itertools import count
@@ -18,34 +18,36 @@ BlockIdentity = tuple[int, int]
 class _COWTransaction:
     action: COWAction
     sequence: Sequence
-    original_cached_tokens: int
 
 
 @dataclass(eq=False, slots=True)
-class PrefixNode:
+class _PrefixEntry:
     namespace: Hashable | None
-    parent: PrefixNode | None
+    parent: _PrefixEntry | None
     block_tokens: TokenBlock
     block_id: int
     block_generation: int
     last_access: int = 0
-    children: dict[TokenBlock, PrefixNode] = field(default_factory=dict)
+    children: dict[TokenBlock, _PrefixEntry] = field(default_factory=dict)
 
     @property
     def identity(self) -> BlockIdentity:
         return self.block_id, self.block_generation
 
 
-class CompletedPrefixTree:
-    """A block-oriented prefix tree for immutable, completed Prompt KV."""
+class _BlockPrefixTree:
+    """Index successfully published Prompt KV by physical cache page.
+
+    Each entry owns one physical generation. Partial pages remain leaves, so
+    this is a block-oriented prefix tree rather than a split/merge Radix Tree.
+    """
 
     def __init__(self, block_size: int):
         self.block_size = block_size
-        self._roots: dict[Hashable | None, dict[TokenBlock, PrefixNode]] = {}
-        self._nodes_by_identity: dict[BlockIdentity, PrefixNode] = {}
-        self._eviction_heap: list[tuple[int, int, PrefixNode]] = []
+        self._roots: dict[Hashable | None, dict[TokenBlock, _PrefixEntry]] = {}
+        self._nodes_by_identity: dict[BlockIdentity, _PrefixEntry] = {}
+        self._eviction_heap: list[tuple[int, BlockIdentity, _PrefixEntry]] = []
         self._clock = 0
-        self._heap_serial = 0
 
     def match(
         self,
@@ -54,9 +56,9 @@ class CompletedPrefixTree:
         generation_of: Callable[[int], int],
         *,
         touch: bool = True,
-    ) -> tuple[list[int], int]:
-        matched: list[int] = []
-        parent: PrefixNode | None = None
+    ) -> tuple[tuple[BlockIdentity, ...], int]:
+        matched: list[BlockIdentity] = []
+        parent: _PrefixEntry | None = None
         offset = 0
         while offset < len(token_ids):
             key = tuple(token_ids[offset:offset + self.block_size])
@@ -65,7 +67,7 @@ class CompletedPrefixTree:
                 if parent is not None
                 else self._roots.get(namespace, {})
             )
-            best: tuple[PrefixNode, int] | None = None
+            best: tuple[_PrefixEntry, int] | None = None
             for node in children.values():
                 if (
                     generation_of(node.block_id) != node.block_generation
@@ -87,12 +89,12 @@ class CompletedPrefixTree:
             node, width = best
             if touch:
                 self._touch(node)
-            matched.append(node.block_id)
+            matched.append(node.identity)
             offset += width
             if width < self.block_size:
                 break
             parent = node
-        return matched, offset
+        return tuple(matched), offset
 
     def publish(
         self,
@@ -105,13 +107,11 @@ class CompletedPrefixTree:
             (len(token_ids) + self.block_size - 1) // self.block_size,
             len(block_ids),
         )
-        parent: PrefixNode | None = None
+        parent: _PrefixEntry | None = None
         added: list[BlockIdentity] = []
         for logical_index in range(published_blocks):
             start = logical_index * self.block_size
             key = tuple(token_ids[start:start + self.block_size])
-            if not key:
-                break
             children = (
                 parent.children
                 if parent is not None
@@ -123,7 +123,7 @@ class CompletedPrefixTree:
                     generation_of(node.block_id) != node.block_generation
                     or self._nodes_by_identity.get(node.identity) is not node
                 ):
-                    raise RuntimeError("stale physical generation in prefix tree")
+                    raise RuntimeError("stale physical generation in block prefix tree")
                 self._touch(node)
                 parent = node
                 continue
@@ -143,14 +143,14 @@ class CompletedPrefixTree:
                         f"physical block generation {identity} already indexes another prefix"
                     )
                 if children.get(node.block_tokens) is not node:
-                    raise RuntimeError("prefix tree parent/child index is inconsistent")
+                    raise RuntimeError("block prefix tree parent/child mapping is inconsistent")
                 del children[node.block_tokens]
                 node.block_tokens = key
                 children[key] = node
                 self._touch(node)
                 parent = node
                 continue
-            node = PrefixNode(
+            node = _PrefixEntry(
                 namespace=namespace,
                 parent=parent,
                 block_tokens=key,
@@ -164,10 +164,10 @@ class CompletedPrefixTree:
             parent = node
         return tuple(added)
 
-    def discard_identity(self, identity: BlockIdentity) -> bool:
+    def discard_identity(self, identity: BlockIdentity) -> None:
         node = self._nodes_by_identity.get(identity)
         if node is None:
-            return False
+            return
         if node.children:
             raise RuntimeError("cannot discard a non-leaf prefix node")
         siblings = (
@@ -176,19 +176,18 @@ class CompletedPrefixTree:
             else self._roots[node.namespace]
         )
         if siblings.get(node.block_tokens) is not node:
-            raise RuntimeError("prefix tree parent/child index is inconsistent")
+            raise RuntimeError("block prefix tree parent/child mapping is inconsistent")
         del siblings[node.block_tokens]
         del self._nodes_by_identity[identity]
         if node.parent is None and not siblings:
             del self._roots[node.namespace]
-        return True
 
     def evict_leaf(
         self,
         protected: set[BlockIdentity] | None = None,
     ) -> BlockIdentity:
         protected = protected or set()
-        deferred: list[tuple[int, int, PrefixNode]] = []
+        deferred: list[tuple[int, BlockIdentity, _PrefixEntry]] = []
         while self._eviction_heap:
             entry = heapq.heappop(self._eviction_heap)
             stamp, _, node = entry
@@ -211,7 +210,7 @@ class CompletedPrefixTree:
             return identity
         for candidate in deferred:
             heapq.heappush(self._eviction_heap, candidate)
-        raise RuntimeError("prefix tree has no evictable leaf")
+        raise RuntimeError("block prefix tree has no evictable leaf")
 
     def clear(self) -> tuple[BlockIdentity, ...]:
         removed = tuple(self._nodes_by_identity)
@@ -220,61 +219,16 @@ class CompletedPrefixTree:
         self._eviction_heap.clear()
         return removed
 
-    @property
-    def entries(self) -> tuple[PrefixNode, ...]:
-        return tuple(self._nodes_by_identity.values())
-
-    def contains_identity(self, identity: BlockIdentity) -> bool:
-        return identity in self._nodes_by_identity
-
-    @property
-    def evictable_entries(self) -> tuple[PrefixNode, ...]:
-        leaves = (node for node in self._nodes_by_identity.values() if not node.children)
-        return tuple(sorted(
-            leaves, key=lambda node: (node.last_access, *node.identity)
-        ))
-
-    def _touch(self, node: PrefixNode) -> None:
+    def _touch(self, node: _PrefixEntry) -> None:
         self._clock += 1
         node.last_access = self._clock
         self._push_eviction_candidate(node)
 
-    def _push_eviction_candidate(self, node: PrefixNode) -> None:
-        self._heap_serial += 1
+    def _push_eviction_candidate(self, node: _PrefixEntry) -> None:
         heapq.heappush(
             self._eviction_heap,
-            (node.last_access, self._heap_serial, node),
+            (node.last_access, node.identity, node),
         )
-
-    def check_invariants(self, generation_of: Callable[[int], int]) -> bool:
-        visited: dict[BlockIdentity, PrefixNode] = {}
-
-        def visit(
-            node: PrefixNode,
-            namespace: Hashable | None,
-            parent: PrefixNode | None,
-        ) -> None:
-            assert node.namespace == namespace
-            assert node.parent is parent
-            assert 0 < len(node.block_tokens) <= self.block_size
-            if node.children:
-                assert len(node.block_tokens) == self.block_size
-            assert generation_of(node.block_id) == node.block_generation
-            assert node.last_access > 0
-            assert node.identity not in visited
-            assert self._nodes_by_identity.get(node.identity) is node
-            visited[node.identity] = node
-            for key, child in node.children.items():
-                assert key == child.block_tokens
-                visit(child, namespace, node)
-
-        for namespace, roots in self._roots.items():
-            assert roots
-            for key, root in roots.items():
-                assert key == root.block_tokens
-                visit(root, namespace, None)
-        assert visited == self._nodes_by_identity
-        return True
 
 
 @dataclass(slots=True)
@@ -295,10 +249,10 @@ class CacheBlock:
 
 
 class PrefixBlockManager:
-    """TP=1 KV allocator with a completed-Prompt prefix tree.
+    """TP=1 KV allocator with a published-Prompt Block Prefix Tree.
 
-    ``Sequence.block_table`` remains the only request-level block table. Tree
-    nodes own cache residency references to immutable physical generations.
+    ``Sequence.block_table`` remains the only request-level block table. Index
+    entries own cache residency references to immutable physical generations.
     """
 
     def __init__(
@@ -307,7 +261,6 @@ class PrefixBlockManager:
         block_size: int,
         *,
         default_namespace: Hashable | None = None,
-        namespace_getter: Callable[[Sequence], Hashable | None] | None = None,
     ):
         if num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
@@ -316,16 +269,10 @@ class PrefixBlockManager:
         self.block_size = block_size
         self.blocks = [CacheBlock(block_id) for block_id in range(num_blocks)]
         self.free_block_ids: deque[int] = deque(range(num_blocks))
-        self.prefix_tree = CompletedPrefixTree(block_size)
+        self._prefix_tree = _BlockPrefixTree(block_size)
         self.default_namespace = default_namespace
-        self.namespace_getter = namespace_getter
         self._cow_ids = count(1)
         self._pending_cows: dict[int, _COWTransaction] = {}
-
-    def _namespace(self, seq: Sequence) -> Hashable | None:
-        if self.namespace_getter is not None:
-            return self.namespace_getter(seq)
-        return self.default_namespace
 
     def _generation_of(self, block_id: int) -> int:
         return self.blocks[block_id].generation
@@ -339,8 +286,7 @@ class PrefixBlockManager:
         block = self.blocks[block_id]
         assert block.ref_count == 0
         old_identity = block_id, block.generation
-        if self.prefix_tree.contains_identity(old_identity):
-            self.prefix_tree.discard_identity(old_identity)
+        self._prefix_tree.discard_identity(old_identity)
         block.generation += 1
         block.sequence_ref_count = 1
         return block_id
@@ -377,65 +323,35 @@ class PrefixBlockManager:
         if block.ref_count:
             return
         identity = block.block_id, block.generation
-        if self.prefix_tree.contains_identity(identity):
-            self.prefix_tree.discard_identity(identity)
+        self._prefix_tree.discard_identity(identity)
         self.free_block_ids.append(block.block_id)
 
-    @property
-    def used_block_ids(self) -> set[int]:
-        """Derive residency from references instead of storing duplicate state."""
+    def try_allocate(self, seq: Sequence) -> tuple[bool, COWAction | None]:
+        """Match and allocate atomically; return ``(False, None)`` on pressure."""
 
-        return {block.block_id for block in self.blocks if block.ref_count}
-
-    def _match(
-        self, seq: Sequence, *, touch: bool = True
-    ) -> tuple[tuple[BlockIdentity, ...], int]:
-        block_ids, matched_tokens = self.prefix_tree.match(
-            seq.prompt_token_ids,
-            self._namespace(seq),
-            self._generation_of,
-            touch=touch,
-        )
-        return (
-            tuple((block_id, self.blocks[block_id].generation) for block_id in block_ids),
-            matched_tokens,
-        )
-
-    def can_allocate(self, seq: Sequence) -> int:
-        identities, matched_tokens = self._match(seq)
-        full_blocks = matched_tokens // self.block_size
-        new_blocks = seq.num_blocks - full_blocks
-        if new_blocks < 0:
-            raise RuntimeError("matched prefix exceeds the request block count")
-        self.evict_cached_blocks_until_free(new_blocks, protected=set(identities))
-        if len(self.free_block_ids) < new_blocks:
-            return -1
-        return full_blocks
-
-    def allocate(
-        self,
-        seq: Sequence,
-        num_cached_blocks: int,
-    ) -> COWAction | None:
-        if seq.block_table:
-            raise RuntimeError("Sequence already owns a block table")
+        if seq.block_table or seq.num_cached_tokens:
+            raise RuntimeError("Sequence already owns KV cache state")
         if seq.seq_id in self._pending_cows:
             raise RuntimeError("Sequence already has a pending COW transaction")
-        identities, matched_tokens = self._match(seq)
+        identities, matched_tokens = self._prefix_tree.match(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            self._generation_of,
+        )
         full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
-        if full_blocks != num_cached_blocks:
-            raise RuntimeError("prefix match changed between can_allocate and allocate")
-        direct_identities = identities[:num_cached_blocks]
+        direct_identities = identities[:full_blocks]
         direct_blocks = [identity[0] for identity in direct_identities]
         partial_identity = (
-            identities[num_cached_blocks]
+            identities[full_blocks]
             if partial_tokens
             else None
         )
-        new_count = seq.num_blocks - num_cached_blocks
+        new_count = seq.num_blocks - full_blocks
+        if new_count < 0:
+            raise RuntimeError("matched prefix exceeds the request block count")
         self.evict_cached_blocks_until_free(new_count, protected=set(identities))
         if len(self.free_block_ids) < new_count:
-            raise RuntimeError("no free KV cache blocks available")
+            return False, None
 
         acquired_cached: list[int] = []
         allocated: list[int] = []
@@ -462,34 +378,27 @@ class PrefixBlockManager:
                 self._release(block_id, "sequence_ref_count")
             raise
 
-        original_cached_tokens = seq.num_cached_tokens
-        cached_before = num_cached_blocks * self.block_size
+        cached_before = full_blocks * self.block_size
         seq.block_table.extend([*direct_blocks, *allocated])
         seq.num_cached_tokens = cached_before
         if partial_identity is None:
-            return None
+            return True, None
 
-        destination_block_id = seq.block_table[num_cached_blocks]
+        destination_block_id = seq.block_table[full_blocks]
         destination = self.blocks[destination_block_id]
         action = COWAction(
             transaction_id=next(self._cow_ids),
             sequence_id=seq.seq_id,
-            logical_block_index=num_cached_blocks,
+            logical_block_index=full_blocks,
             source_block_id=partial_identity[0],
             destination_block_id=destination_block_id,
             valid_tokens=partial_tokens,
-            cached_tokens_before=cached_before,
-            cached_tokens_on_commit=matched_tokens,
             source_generation=partial_identity[1],
             destination_generation=destination.generation,
         )
-        transaction = _COWTransaction(
-            action,
-            seq,
-            original_cached_tokens,
-        )
+        transaction = _COWTransaction(action, seq)
         self._pending_cows[seq.seq_id] = transaction
-        return action
+        return True, action
 
     def pending_cow(self, seq: Sequence) -> COWAction | None:
         transaction = self._pending_cows.get(seq.seq_id)
@@ -498,13 +407,6 @@ class PrefixBlockManager:
         if transaction.sequence is not seq:
             raise RuntimeError("COW Sequence identity does not match its transaction")
         return transaction.action
-
-    @property
-    def pending_cow_actions(self) -> tuple[COWAction, ...]:
-        return tuple(
-            transaction.action
-            for transaction in self._pending_cows.values()
-        )
 
     def _cow_transaction(self, action: COWAction) -> _COWTransaction:
         transaction = self._pending_cows.get(action.sequence_id)
@@ -535,7 +437,8 @@ class PrefixBlockManager:
             raise RuntimeError("COW source is no longer pinned")
         if destination.sequence_ref_count <= 0:
             raise RuntimeError("COW destination is no longer Sequence-owned")
-        if seq.num_cached_tokens != action.cached_tokens_before:
+        cached_before = action.logical_block_index * self.block_size
+        if seq.num_cached_tokens != cached_before:
             raise RuntimeError("COW visible frontier changed before commit")
         return True
 
@@ -547,7 +450,9 @@ class PrefixBlockManager:
             "pin_ref_count",
             action.source_generation,
         )
-        transaction.sequence.num_cached_tokens = action.cached_tokens_on_commit
+        transaction.sequence.num_cached_tokens = (
+            action.logical_block_index * self.block_size + action.valid_tokens
+        )
         del self._pending_cows[action.sequence_id]
 
     def rollback_cow(self, action: COWAction) -> None:
@@ -555,31 +460,13 @@ class PrefixBlockManager:
         self.validate_cow(action)
         seq = transaction.sequence
         self._release_sequence_blocks(seq)
-        seq.num_cached_tokens = transaction.original_cached_tokens
+        seq.num_cached_tokens = 0
         self._release(
             action.source_block_id,
             "pin_ref_count",
             action.source_generation,
         )
         del self._pending_cows[action.sequence_id]
-
-    def copy_cow_or_rollback(
-        self,
-        action: COWAction,
-        copy_adapter: Callable[[int, int, int], None],
-    ) -> None:
-        """Run an injected synchronous copy, retaining the pin on success."""
-
-        self.validate_cow(action)
-        try:
-            copy_adapter(
-                action.source_block_id,
-                action.destination_block_id,
-                action.valid_tokens,
-            )
-        except BaseException:
-            self.rollback_cow(action)
-            raise
 
     def deallocate(self, seq: Sequence) -> None:
         action = self.pending_cow(seq)
@@ -599,31 +486,19 @@ class PrefixBlockManager:
         for block_id in reversed(block_ids):
             self._release(block_id, "sequence_ref_count")
 
-    def can_append(self, seq: Sequence) -> bool:
+    def try_append(self, seq: Sequence) -> bool:
         needs_block = len(seq) % self.block_size == 1
         if needs_block:
             self.evict_cached_blocks_until_free(1)
-        return not needs_block or bool(self.free_block_ids)
-
-    def may_append(self, seq: Sequence) -> None:
-        if len(seq) % self.block_size == 1:
-            block_id = self._allocate_block()
-            seq.block_table.append(block_id)
-
-    def hash_blocks(self, seq: Sequence) -> None:
-        computed_prompt_tokens = min(
-            seq.num_prompt_tokens,
-            seq.num_cached_tokens + seq.num_scheduled_tokens,
-        )
-        self.publish_computed_prefix(
-            seq,
-            computed_prompt_tokens // self.block_size * self.block_size,
-        )
+            if not self.free_block_ids:
+                return False
+            seq.block_table.append(self._allocate_block())
+        return True
 
     def publish_computed_prefix(
         self,
         seq: Sequence,
-        completed_tokens: int | None = None,
+        completed_tokens: int,
     ) -> None:
         """Publish computed Prompt rows, including a partial immutable tail."""
 
@@ -633,16 +508,14 @@ class PrefixBlockManager:
             seq.num_prompt_tokens,
             seq.num_cached_tokens + seq.num_scheduled_tokens,
         )
-        if completed_tokens is None:
-            completed_tokens = computed_frontier
         if completed_tokens < 0 or completed_tokens > computed_frontier:
             raise ValueError("published prefix exceeds the computed Prompt frontier")
         if completed_tokens == 0:
             return
-        added = self.prefix_tree.publish(
+        added = self._prefix_tree.publish(
             seq.prompt_token_ids[:completed_tokens],
             seq.block_table,
-            self._namespace(seq),
+            self.default_namespace,
             self._generation_of,
         )
         for block_id, generation in added:
@@ -657,7 +530,7 @@ class PrefixBlockManager:
     ) -> int:
         if namespace is None:
             namespace = self.default_namespace
-        _, matched_tokens = self.prefix_tree.match(
+        _, matched_tokens = self._prefix_tree.match(
             token_ids,
             namespace,
             self._generation_of,
@@ -665,26 +538,8 @@ class PrefixBlockManager:
         )
         return matched_tokens
 
-    @property
-    def prefix_entries(self) -> tuple[PrefixNode, ...]:
-        return self.prefix_tree.entries
-
-    @property
-    def evictable_prefix_entries(self) -> tuple[PrefixNode, ...]:
-        return self.prefix_tree.evictable_entries
-
-    def block_state(self, block_id: int) -> dict[str, int]:
-        block = self.blocks[block_id]
-        return {
-            "generation": block.generation,
-            "sequence_refs": block.sequence_ref_count,
-            "cache_refs": block.cache_ref_count,
-            "pin_refs": block.pin_ref_count,
-            "ref_count": block.ref_count,
-        }
-
     def clear_prefix_cache(self) -> int:
-        removed = self.prefix_tree.clear()
+        removed = self._prefix_tree.clear()
         for block_id, generation in removed:
             self._release(block_id, "cache_ref_count", generation)
         return len(removed)
@@ -699,42 +554,9 @@ class PrefixBlockManager:
         evicted = 0
         while len(self.free_block_ids) < target:
             try:
-                block_id, generation = self.prefix_tree.evict_leaf(protected)
+                block_id, generation = self._prefix_tree.evict_leaf(protected)
             except RuntimeError:
                 break
             self._release(block_id, "cache_ref_count", generation)
             evicted += 1
         return evicted
-
-    def check_invariants(self, seqs: Iterable[Sequence] = ()) -> bool:
-        free_list = list(self.free_block_ids)
-        free = set(free_list)
-        assert len(free_list) == len(free)
-        tree_cache_refs = Counter(
-            node.block_id for node in self.prefix_tree.entries
-        )
-        transaction_pins = Counter(
-            transaction.action.source_block_id
-            for transaction in self._pending_cows.values()
-        )
-        for block in self.blocks:
-            assert block.sequence_ref_count >= 0
-            assert block.cache_ref_count == tree_cache_refs[block.block_id]
-            assert block.pin_ref_count == transaction_pins[block.block_id]
-            assert (block.block_id in free) == (block.ref_count == 0)
-
-        seqs = tuple(seqs)
-        if seqs:
-            sequence_refs = Counter(
-                block_id
-                for seq in seqs
-                for block_id in seq.block_table
-            )
-            for block in self.blocks:
-                assert block.sequence_ref_count >= sequence_refs[block.block_id]
-
-        for transaction in self._pending_cows.values():
-            self.validate_cow(transaction.action)
-
-        self.prefix_tree.check_invariants(self._generation_of)
-        return True

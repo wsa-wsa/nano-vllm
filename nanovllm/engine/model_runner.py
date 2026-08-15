@@ -229,18 +229,16 @@ class ModelRunner:
         for seq in seqs:
             start = seq.num_cached_tokens if is_prefill else len(seq) - 1
             count = seq.num_scheduled_tokens if is_prefill else 1
-            cached_after = start + count if is_prefill else len(seq)
             if seq.block_table:
                 plan = ScheduledSequence.from_sequence(
                     seq,
                     block_size=self.block_size,
                     query_start=start,
                     query_token_count=count,
-                    cached_tokens_after=cached_after,
                 )
             else:  # model warmup runs before KV allocation
                 plan = ScheduledSequence(
-                    seq, start, (), (-1,) * count, cached_after
+                    seq, start, (), (-1,) * count
                 )
             plans.append(plan)
             targets.append(SampleTarget(len(plans) - 1, query_row + count - 1))

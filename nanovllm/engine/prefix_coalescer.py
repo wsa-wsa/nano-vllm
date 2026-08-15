@@ -18,22 +18,7 @@ class PrefixRequest:
 class FollowerDeferral:
     follower_id: Hashable
     producer_id: Hashable
-    shared_prefix: tuple[int, ...]
-
-    @property
-    def target_tokens(self) -> int:
-        return len(self.shared_prefix)
-
-
-@dataclass(frozen=True, slots=True)
-class AdmissionPlan:
-    admitted: tuple[PrefixRequest, ...]
-    remaining: tuple[PrefixRequest, ...]
-    deferrals: tuple[FollowerDeferral, ...]
-
-    @property
-    def deferred_ids(self) -> frozenset[Hashable]:
-        return frozenset(item.follower_id for item in self.deferrals)
+    target_tokens: int
 
 
 class PrefixCoalescer:
@@ -59,7 +44,7 @@ class PrefixCoalescer:
         ready: Sequence[PrefixRequest],
         active_prefills: Iterable[PrefixRequest],
         max_admissions: int,
-    ) -> AdmissionPlan:
+    ) -> tuple[PrefixRequest, ...]:
         ready, active = tuple(ready), tuple(active_prefills)
         active_ids = {item.request_id for item in active}
         for follower_id, item in tuple(self._deferrals.items()):
@@ -70,7 +55,7 @@ class PrefixCoalescer:
             admitted = ready[:max(0, max_admissions)]
             for item in admitted:
                 self._deferrals.pop(item.request_id, None)
-            return AdmissionPlan(admitted, ready[len(admitted):], ())
+            return admitted
 
         producers: dict[tuple[Hashable, tuple[int, ...]], list[PrefixRequest]] = {}
         for item in active:
@@ -79,11 +64,9 @@ class PrefixCoalescer:
                 producers.setdefault(key, []).append(item)
 
         admitted: list[PrefixRequest] = []
-        remaining: list[PrefixRequest] = []
         decisions: list[FollowerDeferral] = []
         for item in ready:
             if len(admitted) >= max_admissions:
-                remaining.append(item)
                 continue
             key = self._bucket(item)
             producer, common = self._best(item, producers.get(key, ()))
@@ -96,17 +79,16 @@ class PrefixCoalescer:
             decision = FollowerDeferral(
                 item.request_id,
                 producer.request_id,
-                item.prompt_token_ids[:common],
+                common,
             )
             self._deferrals[item.request_id] = decision
             decisions.append(decision)
-            remaining.append(item)
 
         if self.min_saved_tokens and decisions:
             return self._apply_saved_work_floor(
                 ready, admitted, decisions, max_admissions
             )
-        return AdmissionPlan(tuple(admitted), tuple(remaining), tuple(decisions))
+        return tuple(admitted)
 
     def order_prefills(
         self, candidates: Iterable[PrefixRequest]
@@ -181,7 +163,7 @@ class PrefixCoalescer:
         admitted: list[PrefixRequest],
         decisions: list[FollowerDeferral],
         max_admissions: int,
-    ) -> AdmissionPlan:
+    ) -> tuple[PrefixRequest, ...]:
         ready_by_id = {item.request_id: item for item in ready}
         saved: dict[Hashable, int] = {}
         for item in decisions:
@@ -202,6 +184,4 @@ class PrefixCoalescer:
                 self._deferrals.pop(item.request_id, None)
             if item.request_id in rejected_ids and len(admitted) < max_admissions:
                 admitted.append(item)
-        admitted_ids = {item.request_id for item in admitted}
-        remaining = tuple(item for item in ready if item.request_id not in admitted_ids)
-        return AdmissionPlan(tuple(admitted), remaining, kept)
+        return tuple(admitted)

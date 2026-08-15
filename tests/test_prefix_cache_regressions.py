@@ -10,6 +10,12 @@ from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.prefix_coalescer import PrefixCoalescer, PrefixRequest
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.sampling_params import SamplingParams
+from tests.prefix_cache_test_support import (
+    assert_manager_invariants,
+    block_state,
+    copy_cow_or_rollback,
+    prefix_entries,
+)
 
 
 BLOCK_SIZE = 4
@@ -35,6 +41,19 @@ def scheduler(total=8, prefill=8, max_sequences=8, blocks=32):
     ))
 
 
+def allocate(manager, seq):
+    allocated, action = manager.try_allocate(seq)
+    assert allocated
+    return action
+
+
+def publish(manager, seq, frontier):
+    seq.num_scheduled_tokens = frontier - seq.num_cached_tokens
+    manager.publish_computed_prefix(seq, frontier)
+    seq.num_cached_tokens = frontier
+    seq.num_scheduled_tokens = 0
+
+
 def runner_output(batch):
     sequence_ids = (
         batch.sequences[target.sequence_index].sequence_id
@@ -49,8 +68,7 @@ def runner_output(batch):
 
 def active_decode(target, prompt, completion):
     seq = sequence(prompt)
-    cached = target.block_manager.can_allocate(seq)
-    assert target.block_manager.allocate(seq, cached) is None
+    assert allocate(target.block_manager, seq) is None
     seq.num_scheduled_tokens = len(prompt)
     target.block_manager.publish_computed_prefix(seq, len(prompt))
     seq.num_cached_tokens = len(prompt)
@@ -74,16 +92,14 @@ class PrefixCacheRegressionTests(unittest.TestCase):
                 for index in range(fanout)
             )
 
-        four = PrefixCoalescer(256, min_saved_tokens=1024).plan_admissions(
-            requests(4), (), 8
-        )
-        five = PrefixCoalescer(256, min_saved_tokens=1024).plan_admissions(
-            requests(5), (), 8
-        )
-        self.assertEqual(len(four.admitted), 4)
-        self.assertFalse(four.deferrals)
-        self.assertEqual(len(five.admitted), 1)
-        self.assertEqual(len(five.deferrals), 4)
+        four_policy = PrefixCoalescer(256, min_saved_tokens=1024)
+        five_policy = PrefixCoalescer(256, min_saved_tokens=1024)
+        four = four_policy.plan_admissions(requests(4), (), 8)
+        five = five_policy.plan_admissions(requests(5), (), 8)
+        self.assertEqual(len(four), 4)
+        self.assertFalse(four_policy.deferrals)
+        self.assertEqual(len(five), 1)
+        self.assertEqual(len(five_policy.deferrals), 4)
 
     def test_deferred_follower_does_not_block_unrelated_admission(self):
         policy = PrefixCoalescer(3)
@@ -91,13 +107,15 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         follower = PrefixRequest("follower", "model", (1, 2, 3, 9))
         unrelated = PrefixRequest("unrelated", "model", (7, 8, 9))
         plan = policy.plan_admissions((follower, unrelated), (producer,), 1)
-        self.assertEqual(tuple(item.request_id for item in plan.admitted), ("unrelated",))
-        self.assertEqual(plan.deferred_ids, {"follower"})
+        self.assertEqual(tuple(item.request_id for item in plan), ("unrelated",))
+        self.assertEqual(
+            {item.follower_id for item in policy.deferrals}, {"follower"}
+        )
 
     def test_partial_cow_failure_releases_pin_and_private_page(self):
         manager = PrefixBlockManager(3, BLOCK_SIZE)
         producer = sequence([1, 2, 3])
-        self.assertIsNone(manager.allocate(producer, manager.can_allocate(producer)))
+        self.assertIsNone(allocate(manager, producer))
         producer.num_scheduled_tokens = 3
         manager.publish_computed_prefix(producer, 3)
         producer.num_cached_tokens = 3
@@ -105,16 +123,17 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         manager.deallocate(producer)
 
         follower = sequence([1, 2, 3, 9])
-        action = manager.allocate(follower, manager.can_allocate(follower))
-        self.assertEqual(manager.block_state(action.source_block_id)["pin_refs"], 1)
+        action = allocate(manager, follower)
+        self.assertEqual(block_state(manager, action.source_block_id)["pin_refs"], 1)
         with self.assertRaisesRegex(RuntimeError, "copy failed"):
-            manager.copy_cow_or_rollback(
+            copy_cow_or_rollback(
+                manager,
                 action,
                 lambda *_: (_ for _ in ()).throw(RuntimeError("copy failed")),
             )
         self.assertEqual(follower.block_table, [])
-        self.assertEqual(manager.block_state(action.source_block_id)["pin_refs"], 0)
-        self.assertTrue(manager.check_invariants((follower,)))
+        self.assertEqual(block_state(manager, action.source_block_id)["pin_refs"], 0)
+        self.assertTrue(assert_manager_invariants(manager, (follower,)))
 
     def test_async_cow_failure_drains_all_enqueued_completions(self):
         log = []
@@ -131,7 +150,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         def action(transaction_id, source, destination):
             return COWAction(
                 transaction_id, transaction_id, 0, source, destination,
-                2, 0, 2, 1, 1,
+                2, 1, 1,
             )
 
         runner = ModelRunner.__new__(ModelRunner)
@@ -154,7 +173,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         runner.kv_cache = torch.full((2, 3, 2, BLOCK_SIZE, 1, 1), -1.0)
         runner.kv_cache[:, :, 0] = torch.arange(BLOCK_SIZE).reshape(1, 1, -1, 1, 1)
         source = runner.kv_cache[:, :, 0].clone()
-        action = COWAction(1, 1, 0, 0, 1, 2, 0, 2, 1, 1)
+        action = COWAction(1, 1, 0, 0, 1, 2, 1, 1)
         self.assertEqual(runner.execute_cow_actions((action,)), (1,))
         torch.testing.assert_close(runner.kv_cache[:, :, 0], source)
         torch.testing.assert_close(runner.kv_cache[:, :, 1, :2], source[:, :, :2])
@@ -166,21 +185,23 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         resume = sequence([11, 12, 13])
         resume.append_token(14)
         target.waiting.append(resume)
-        original_allocate = target.block_manager.allocate
+        original_allocate = target.block_manager.try_allocate
 
-        def fail_resume(seq, cached):
+        def fail_resume(seq):
             if seq is resume:
                 raise RuntimeError("resume allocation failed")
-            return original_allocate(seq, cached)
+            return original_allocate(seq)
 
-        target.block_manager.allocate = fail_resume
+        target.block_manager.try_allocate = fail_resume
         with self.assertRaisesRegex(RuntimeError, "resume allocation"):
             target.schedule()
-        target.block_manager.allocate = original_allocate
+        target.block_manager.try_allocate = original_allocate
         self.assertFalse(target._inflight)
         self.assertEqual(decode.num_scheduled_tokens, 0)
         self.assertEqual(resume.block_table, [])
-        self.assertTrue(target.block_manager.check_invariants((decode, resume)))
+        self.assertTrue(
+            assert_manager_invariants(target.block_manager, (decode, resume))
+        )
 
         output = target.schedule()
         self.assertEqual(
@@ -211,18 +232,117 @@ class PrefixCacheRegressionTests(unittest.TestCase):
     def test_generation_invalidates_evicted_prefix(self):
         manager = PrefixBlockManager(1, BLOCK_SIZE)
         first = sequence([7])
-        manager.allocate(first, 0)
+        allocate(manager, first)
         first.num_scheduled_tokens = 1
         manager.publish_computed_prefix(first, 1)
-        old_generation = manager.block_state(0)["generation"]
+        old_generation = block_state(manager, 0)["generation"]
         manager.deallocate(first)
         self.assertEqual(manager.clear_prefix_cache(), 1)
 
         replacement = sequence([9])
-        manager.allocate(replacement, 0)
-        self.assertGreater(manager.block_state(0)["generation"], old_generation)
+        allocate(manager, replacement)
+        self.assertGreater(block_state(manager, 0)["generation"], old_generation)
         self.assertEqual(manager.cached_prefix_tokens([7]), 0)
-        self.assertTrue(manager.check_invariants((replacement,)))
+        self.assertTrue(assert_manager_invariants(manager, (replacement,)))
+
+    def test_partial_entry_extends_to_full_and_branches(self):
+        manager = PrefixBlockManager(7, BLOCK_SIZE)
+        producer = sequence([1, 2, 3, 4])
+        allocate(manager, producer)
+        source = producer.block_table[0]
+        publish(manager, producer, 1)
+        publish(manager, producer, 3)
+        self.assertEqual(manager.cached_prefix_tokens([1, 2, 3, 8]), 3)
+        self.assertEqual(block_state(manager, source)["cache_refs"], 1)
+
+        branch = sequence([1, 2, 9, 10])
+        action = allocate(manager, branch)
+        self.assertEqual(action.valid_tokens, 2)
+        manager.commit_cow(action)
+        publish(manager, branch, 4)
+        publish(manager, producer, 4)
+        self.assertEqual(manager.cached_prefix_tokens(branch.prompt_token_ids), 4)
+        self.assertEqual(manager.cached_prefix_tokens(producer.prompt_token_ids), 4)
+        self.assertTrue(assert_manager_invariants(manager, (producer, branch)))
+
+    def test_lazy_heap_skips_stale_physical_generation(self):
+        manager = PrefixBlockManager(1, BLOCK_SIZE)
+        old = sequence([62, 63])
+        allocate(manager, old)
+        publish(manager, old, 2)
+        block_id = old.block_table[0]
+        stale_entry = prefix_entries(manager)[0]
+        manager.deallocate(old)
+        self.assertEqual(manager.clear_prefix_cache(), 1)
+
+        replacement = sequence([64, 65])
+        allocate(manager, replacement)
+        self.assertEqual(replacement.block_table, [block_id])
+        self.assertGreater(
+            block_state(manager, block_id)["generation"],
+            stale_entry.block_generation,
+        )
+        publish(manager, replacement, 2)
+        manager.deallocate(replacement)
+        manager._prefix_tree._push_eviction_candidate(stale_entry)
+        self.assertEqual(manager.evict_cached_blocks_until_free(1), 1)
+        self.assertEqual(manager.cached_prefix_tokens(old.prompt_token_ids), 0)
+        self.assertEqual(
+            manager.cached_prefix_tokens(replacement.prompt_token_ids), 0
+        )
+        self.assertTrue(assert_manager_invariants(manager, (old, replacement)))
+
+    def test_capacity_eviction_protects_matched_page(self):
+        manager = PrefixBlockManager(2, BLOCK_SIZE)
+        retained = sequence([71, 72, 73, 74])
+        other = sequence([81, 82, 83, 84])
+        for item in (retained, other):
+            allocate(manager, item)
+            publish(manager, item, BLOCK_SIZE)
+            manager.deallocate(item)
+
+        follower = sequence([71, 72, 73, 74, 75])
+        allocated, action = manager.try_allocate(follower)
+        self.assertTrue(allocated)
+        self.assertIsNone(action)
+        self.assertEqual(follower.num_cached_tokens, BLOCK_SIZE)
+        self.assertEqual(
+            manager.cached_prefix_tokens(retained.prompt_token_ids), BLOCK_SIZE
+        )
+        self.assertEqual(manager.cached_prefix_tokens(other.prompt_token_ids), 0)
+        self.assertTrue(assert_manager_invariants(manager, (follower,)))
+
+    def test_fresh_admission_uses_two_prefix_probes(self):
+        target = scheduler()
+        request = sequence([1, 2, 3])
+        target.add(request)
+        original_match = target.block_manager._prefix_tree.match
+        probes = 0
+
+        def counted_match(*args, **kwargs):
+            nonlocal probes
+            probes += 1
+            return original_match(*args, **kwargs)
+
+        target.block_manager._prefix_tree.match = counted_match
+        output = target.schedule()
+        self.assertEqual(probes, 2)  # one policy view, one atomic allocation
+        target.rollback_batch(output.batches[0])
+        self.assertTrue(assert_manager_invariants(target.block_manager, (request,)))
+
+    def test_leaf_eviction_requeues_touched_parent_without_heap_tie(self):
+        manager = PrefixBlockManager(2, BLOCK_SIZE)
+        chain = sequence(list(range(2 * BLOCK_SIZE)))
+        allocate(manager, chain)
+        publish(manager, chain, len(chain))
+        manager.deallocate(chain)
+        self.assertEqual(
+            manager.cached_prefix_tokens(chain.prompt_token_ids, touch=True),
+            len(chain),
+        )
+        self.assertEqual(manager.evict_cached_blocks_until_free(2), 2)
+        self.assertEqual(len(manager.free_block_ids), 2)
+        self.assertTrue(assert_manager_invariants(manager, (chain,)))
 
 
 if __name__ == "__main__":
