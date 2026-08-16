@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from collections.abc import Callable, Hashable, Sequence as TokenSequence
+from collections.abc import Callable, Sequence as TokenSequence
 from dataclasses import dataclass, field
 import heapq
 from itertools import count
@@ -22,7 +22,6 @@ class _COWTransaction:
 
 @dataclass(eq=False, slots=True)
 class _PrefixEntry:
-    namespace: Hashable | None
     parent: _PrefixEntry | None
     block_tokens: TokenBlock
     block_id: int
@@ -44,7 +43,7 @@ class _BlockPrefixTree:
 
     def __init__(self, block_size: int):
         self.block_size = block_size
-        self._roots: dict[Hashable | None, dict[TokenBlock, _PrefixEntry]] = {}
+        self._roots: dict[TokenBlock, _PrefixEntry] = {}
         self._nodes_by_identity: dict[BlockIdentity, _PrefixEntry] = {}
         self._eviction_heap: list[tuple[int, BlockIdentity, _PrefixEntry]] = []
         self._clock = 0
@@ -52,7 +51,6 @@ class _BlockPrefixTree:
     def match(
         self,
         token_ids: TokenSequence[int],
-        namespace: Hashable | None,
         generation_of: Callable[[int], int],
         *,
         touch: bool = True,
@@ -62,11 +60,7 @@ class _BlockPrefixTree:
         offset = 0
         while offset < len(token_ids):
             key = tuple(token_ids[offset:offset + self.block_size])
-            children = (
-                parent.children
-                if parent is not None
-                else self._roots.get(namespace, {})
-            )
+            children = parent.children if parent is not None else self._roots
             best: tuple[_PrefixEntry, int] | None = None
             for node in children.values():
                 if (
@@ -100,7 +94,6 @@ class _BlockPrefixTree:
         self,
         token_ids: TokenSequence[int],
         block_ids: TokenSequence[int],
-        namespace: Hashable | None,
         generation_of: Callable[[int], int],
     ) -> tuple[BlockIdentity, ...]:
         published_blocks = min(
@@ -112,11 +105,7 @@ class _BlockPrefixTree:
         for logical_index in range(published_blocks):
             start = logical_index * self.block_size
             key = tuple(token_ids[start:start + self.block_size])
-            children = (
-                parent.children
-                if parent is not None
-                else self._roots.setdefault(namespace, {})
-            )
+            children = parent.children if parent is not None else self._roots
             node = children.get(key)
             if node is not None:
                 if (
@@ -133,8 +122,7 @@ class _BlockPrefixTree:
             node = self._nodes_by_identity.get(identity)
             if node is not None:
                 if (
-                    node.namespace != namespace
-                    or node.parent is not parent
+                    node.parent is not parent
                     or len(key) < len(node.block_tokens)
                     or key[:len(node.block_tokens)] != node.block_tokens
                     or node.children
@@ -151,7 +139,6 @@ class _BlockPrefixTree:
                 parent = node
                 continue
             node = _PrefixEntry(
-                namespace=namespace,
                 parent=parent,
                 block_tokens=key,
                 block_id=block_id,
@@ -170,17 +157,11 @@ class _BlockPrefixTree:
             return
         if node.children:
             raise RuntimeError("cannot discard a non-leaf prefix node")
-        siblings = (
-            node.parent.children
-            if node.parent is not None
-            else self._roots[node.namespace]
-        )
+        siblings = node.parent.children if node.parent is not None else self._roots
         if siblings.get(node.block_tokens) is not node:
             raise RuntimeError("block prefix tree parent/child mapping is inconsistent")
         del siblings[node.block_tokens]
         del self._nodes_by_identity[identity]
-        if node.parent is None and not siblings:
-            del self._roots[node.namespace]
 
     def evict_leaf(
         self,
@@ -237,14 +218,14 @@ class CacheBlock:
     generation: int = 0
     sequence_ref_count: int = 0
     cache_ref_count: int = 0
-    pin_ref_count: int = 0
+    cow_ref_count: int = 0
 
     @property
     def ref_count(self) -> int:
         return (
             self.sequence_ref_count
             + self.cache_ref_count
-            + self.pin_ref_count
+            + self.cow_ref_count
         )
 
 
@@ -259,8 +240,6 @@ class PrefixBlockManager:
         self,
         num_blocks: int,
         block_size: int,
-        *,
-        default_namespace: Hashable | None = None,
     ):
         if num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
@@ -270,7 +249,6 @@ class PrefixBlockManager:
         self.blocks = [CacheBlock(block_id) for block_id in range(num_blocks)]
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self._prefix_tree = _BlockPrefixTree(block_size)
-        self.default_namespace = default_namespace
         self._cow_ids = count(1)
         self._pending_cows: dict[int, _COWTransaction] = {}
 
@@ -335,7 +313,6 @@ class PrefixBlockManager:
             raise RuntimeError("Sequence already has a pending COW transaction")
         identities, matched_tokens = self._prefix_tree.match(
             seq.prompt_token_ids,
-            self.default_namespace,
             self._generation_of,
         )
         full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
@@ -362,7 +339,7 @@ class PrefixBlockManager:
                 acquired_cached.append(block_id)
             if partial_identity is not None:
                 self._retain(
-                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                    partial_identity[0], "cow_ref_count", partial_identity[1]
                 )
                 source_pinned = True
             for _ in range(new_count):
@@ -372,7 +349,7 @@ class PrefixBlockManager:
                 self._release(block_id, "sequence_ref_count")
             if source_pinned:
                 self._release(
-                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                    partial_identity[0], "cow_ref_count", partial_identity[1]
                 )
             for block_id in reversed(acquired_cached):
                 self._release(block_id, "sequence_ref_count")
@@ -433,7 +410,7 @@ class PrefixBlockManager:
             raise RuntimeError("COW source generation is stale")
         if destination.generation != action.destination_generation:
             raise RuntimeError("COW destination generation is stale")
-        if source.pin_ref_count <= 0:
+        if source.cow_ref_count <= 0:
             raise RuntimeError("COW source is no longer pinned")
         if destination.sequence_ref_count <= 0:
             raise RuntimeError("COW destination is no longer Sequence-owned")
@@ -447,7 +424,7 @@ class PrefixBlockManager:
         self.validate_cow(action)
         self._release(
             action.source_block_id,
-            "pin_ref_count",
+            "cow_ref_count",
             action.source_generation,
         )
         transaction.sequence.num_cached_tokens = (
@@ -463,7 +440,7 @@ class PrefixBlockManager:
         seq.num_cached_tokens = 0
         self._release(
             action.source_block_id,
-            "pin_ref_count",
+            "cow_ref_count",
             action.source_generation,
         )
         del self._pending_cows[action.sequence_id]
@@ -515,7 +492,6 @@ class PrefixBlockManager:
         added = self._prefix_tree.publish(
             seq.prompt_token_ids[:completed_tokens],
             seq.block_table,
-            self.default_namespace,
             self._generation_of,
         )
         for block_id, generation in added:
@@ -524,15 +500,11 @@ class PrefixBlockManager:
     def cached_prefix_tokens(
         self,
         token_ids: TokenSequence[int],
-        namespace: Hashable | None = None,
         *,
         touch: bool = False,
     ) -> int:
-        if namespace is None:
-            namespace = self.default_namespace
         _, matched_tokens = self._prefix_tree.match(
             token_ids,
-            namespace,
             self._generation_of,
             touch=touch,
         )

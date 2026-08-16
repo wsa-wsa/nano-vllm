@@ -88,7 +88,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         def requests(fanout):
             shared = tuple(range(258))
             return tuple(
-                PrefixRequest(index, "model", shared + (1000 + index,))
+                PrefixRequest(index, shared + (1000 + index,))
                 for index in range(fanout)
             )
 
@@ -103,9 +103,9 @@ class PrefixCacheRegressionTests(unittest.TestCase):
 
     def test_deferred_follower_does_not_block_unrelated_admission(self):
         policy = PrefixCoalescer(3)
-        producer = PrefixRequest("producer", "model", (1, 2, 3, 4))
-        follower = PrefixRequest("follower", "model", (1, 2, 3, 9))
-        unrelated = PrefixRequest("unrelated", "model", (7, 8, 9))
+        producer = PrefixRequest("producer", (1, 2, 3, 4))
+        follower = PrefixRequest("follower", (1, 2, 3, 9))
+        unrelated = PrefixRequest("unrelated", (7, 8, 9))
         plan = policy.plan_admissions((follower, unrelated), (producer,), 1)
         self.assertEqual(tuple(item.request_id for item in plan), ("unrelated",))
         self.assertEqual(
@@ -124,7 +124,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
 
         follower = sequence([1, 2, 3, 9])
         action = allocate(manager, follower)
-        self.assertEqual(block_state(manager, action.source_block_id)["pin_refs"], 1)
+        self.assertEqual(block_state(manager, action.source_block_id)["cow_refs"], 1)
         with self.assertRaisesRegex(RuntimeError, "copy failed"):
             copy_cow_or_rollback(
                 manager,
@@ -132,7 +132,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
                 lambda *_: (_ for _ in ()).throw(RuntimeError("copy failed")),
             )
         self.assertEqual(follower.block_table, [])
-        self.assertEqual(block_state(manager, action.source_block_id)["pin_refs"], 0)
+        self.assertEqual(block_state(manager, action.source_block_id)["cow_refs"], 0)
         self.assertTrue(assert_manager_invariants(manager, (follower,)))
 
     def test_async_cow_failure_drains_all_enqueued_completions(self):

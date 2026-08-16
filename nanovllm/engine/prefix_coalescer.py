@@ -9,7 +9,6 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class PrefixRequest:
     request_id: Hashable
-    namespace: Hashable
     prompt_token_ids: tuple[int, ...]
     cached_tokens: int = 0
 
@@ -57,7 +56,7 @@ class PrefixCoalescer:
                 self._deferrals.pop(item.request_id, None)
             return admitted
 
-        producers: dict[tuple[Hashable, tuple[int, ...]], list[PrefixRequest]] = {}
+        producers: dict[tuple[int, ...], list[PrefixRequest]] = {}
         for item in active:
             key = self._bucket(item)
             if key is not None:
@@ -132,10 +131,10 @@ class PrefixCoalescer:
 
     def _bucket(
         self, item: PrefixRequest
-    ) -> tuple[Hashable, tuple[int, ...]] | None:
+    ) -> tuple[int, ...] | None:
         if len(item.prompt_token_ids) < self.min_prefix_tokens:
             return None
-        return item.namespace, item.prompt_token_ids[:self.min_prefix_tokens]
+        return item.prompt_token_ids[:self.min_prefix_tokens]
 
     @staticmethod
     def _common(first: Sequence[int], second: Sequence[int]) -> int:

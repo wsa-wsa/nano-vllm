@@ -455,7 +455,6 @@ class PrefixScheduler(Scheduler):
     def _prefix_request(self, seq: Sequence) -> PrefixRequest:
         return PrefixRequest(
             request_id=seq.seq_id,
-            namespace=self.block_manager.default_namespace,
             prompt_token_ids=tuple(seq.prompt_token_ids),
             cached_tokens=self.block_manager.cached_prefix_tokens(
                 seq.prompt_token_ids,

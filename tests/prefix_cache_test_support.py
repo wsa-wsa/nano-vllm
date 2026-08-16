@@ -13,7 +13,7 @@ def block_state(manager, block_id: int) -> dict[str, int]:
         "generation": block.generation,
         "sequence_refs": block.sequence_ref_count,
         "cache_refs": block.cache_ref_count,
-        "pin_refs": block.pin_ref_count,
+        "cow_refs": block.cow_ref_count,
         "ref_count": block.ref_count,
     }
 
@@ -44,7 +44,7 @@ def assert_manager_invariants(manager, seqs=()) -> bool:
     for block in manager.blocks:
         assert block.sequence_ref_count >= 0
         assert block.cache_ref_count == tree_cache_refs[block.block_id]
-        assert block.pin_ref_count == transaction_pins[block.block_id]
+        assert block.cow_ref_count == transaction_pins[block.block_id]
         assert (block.block_id in free) == (block.ref_count == 0)
 
     seqs = tuple(seqs)
@@ -61,8 +61,7 @@ def assert_manager_invariants(manager, seqs=()) -> bool:
     tree = manager._prefix_tree
     visited = {}
 
-    def visit(entry, namespace, parent) -> None:
-        assert entry.namespace == namespace
+    def visit(entry, parent) -> None:
         assert entry.parent is parent
         assert 0 < len(entry.block_tokens) <= tree.block_size
         if entry.children:
@@ -74,12 +73,10 @@ def assert_manager_invariants(manager, seqs=()) -> bool:
         visited[entry.identity] = entry
         for key, child in entry.children.items():
             assert key == child.block_tokens
-            visit(child, namespace, entry)
+            visit(child, entry)
 
-    for namespace, roots in tree._roots.items():
-        assert roots
-        for key, root in roots.items():
-            assert key == root.block_tokens
-            visit(root, namespace, None)
+    for key, root in tree._roots.items():
+        assert key == root.block_tokens
+        visit(root, None)
     assert visited == tree._nodes_by_identity
     return True
