@@ -45,6 +45,7 @@ class _PrefixEntry:
     active_transfer_id: int | None = None
     restore_waiters: dict[Hashable, None] = field(default_factory=dict)
     last_access: int = 0
+    cpu_last_access: int = 0
     children: dict[TokenBlock, _PrefixEntry] = field(default_factory=dict)
 
 
@@ -458,6 +459,7 @@ class PrefixBlockManager:
         self._pending_transfers: dict[int, _TransferTransaction] = {}
         self._restore_recompute: set[Hashable] = set()
         self._restore_claim_entries: dict[Hashable, set[PrefixEntryId]] = {}
+        self._cpu_clock = 0
 
     def _generation_of(self, block_id: int) -> int:
         return self.blocks[block_id].generation
@@ -499,6 +501,7 @@ class PrefixBlockManager:
         if self._prefix_tree.entry(entry_id).active_transfer_id is not None:
             raise RuntimeError("cannot attach a CPU lease during a transfer")
         self._prefix_tree._attach_cpu_lease(entry_id, cpu_lease)
+        self._touch_cpu_entry(self._prefix_tree.entry(entry_id))
 
     def _detach_cpu_lease(self, entry_id: PrefixEntryId) -> HostLease:
         entry = self._prefix_tree.entry(entry_id)
@@ -510,6 +513,12 @@ class PrefixBlockManager:
 
     def _discard_entry(self, entry_id: PrefixEntryId) -> None:
         self._prefix_tree._discard_entry(entry_id)
+
+    def _touch_cpu_entry(self, entry: _PrefixEntry) -> None:
+        if entry.cpu_lease is None:
+            raise RuntimeError("cannot touch a non-resident CPU prefix entry")
+        self._cpu_clock += 1
+        entry.cpu_last_access = self._cpu_clock
 
     def _resolve_gpu_lease(self, entry_id: PrefixEntryId) -> GpuLease:
         gpu_lease = self._prefix_tree.entry(entry_id).gpu_lease
@@ -551,6 +560,13 @@ class PrefixBlockManager:
             raise RuntimeError("a partial prefix entry cannot have children")
 
         cpu_lease = pool.try_reserve()
+        if (
+            cpu_lease is None
+            and pool.num_free_slots == 0
+            and pool.has_transfer_credit
+            and self.reclaim_cpu_cache_slot()
+        ):
+            cpu_lease = pool.try_reserve()
         if cpu_lease is None:
             return None
         action = KVTransferAction(
@@ -599,9 +615,8 @@ class PrefixBlockManager:
     ) -> KVTransferAction | None:
         """Prepare a cold victim without displacing this request's GPU match."""
 
-        entry_ids, _ = self._match_gpu_prefix(
-            seq.prompt_token_ids,
-            self.default_namespace,
+        entry_ids, _ = self._match_sequence_gpu_prefix(
+            seq,
             touch=False,
         )
         protected = {
@@ -626,6 +641,128 @@ class PrefixBlockManager:
             protected=protected,
         )
         return None if entry is None else self.prepare_offload(entry.entry_id)
+
+    def reclaim_cpu_cache_slot(self) -> bool:
+        """Release the coldest safe CPU-resident logical leaf."""
+
+        pool = self.pinned_kv_pool
+        if pool is None:
+            return False
+        entry = self._cold_cpu_cache_entry()
+        if entry is None:
+            return False
+        cpu_lease = entry.cpu_lease
+        if cpu_lease is None or pool.refs(cpu_lease) != (1, 0):
+            raise RuntimeError("CPU reclamation victim is no longer exclusive")
+
+        try:
+            pool.release_residency(cpu_lease)
+            self._prefix_tree._detach_cpu_lease(entry.entry_id)
+        except BaseException as reclaim_error:
+            try:
+                self._converge_cpu_reclaim(entry, cpu_lease, pool)
+            except BaseException as cleanup_error:
+                raise cleanup_error from reclaim_error
+            raise
+        self._discard_empty_leaf(entry)
+        return True
+
+    def _cold_cpu_cache_entry(self) -> _PrefixEntry | None:
+        pool = self._require_pinned_pool()
+        coldest = None
+        for entry in self._prefix_tree._entries_by_id.values():
+            cpu_lease = entry.cpu_lease
+            if (
+                cpu_lease is None
+                or entry.children
+                or entry.active_transfer_id is not None
+                or entry.restore_waiters
+                or pool.refs(cpu_lease) != (1, 0)
+            ):
+                continue
+            if (
+                coldest is None
+                or (entry.cpu_last_access, entry.entry_id)
+                < (coldest.cpu_last_access, coldest.entry_id)
+            ):
+                coldest = entry
+        return coldest
+
+    def _converge_cpu_reclaim(
+        self,
+        entry: _PrefixEntry,
+        cpu_lease: HostLease,
+        pool: PinnedKVPool,
+    ) -> None:
+        try:
+            refs = pool.refs(cpu_lease)
+        except RuntimeError:
+            refs = None
+        owner = self._prefix_tree._entry_id_by_cpu_lease.get(cpu_lease)
+        if entry.cpu_lease not in (None, cpu_lease):
+            raise RuntimeError("CPU reclaim replaced the entry lease")
+        if owner not in (None, entry.entry_id):
+            raise RuntimeError("CPU reclaim replaced the lease owner")
+        if refs is not None:
+            if refs != (1, 0):
+                raise RuntimeError("CPU reclaim left invalid host references")
+            if entry.cpu_lease != cpu_lease or owner != entry.entry_id:
+                raise RuntimeError("CPU reclaim detached a live host lease")
+            return
+        if entry.cpu_lease == cpu_lease:
+            entry.cpu_lease = None
+        if owner == entry.entry_id:
+            del self._prefix_tree._entry_id_by_cpu_lease[cpu_lease]
+        self._discard_empty_leaf(entry)
+
+    def _discard_empty_leaf(self, entry: _PrefixEntry) -> None:
+        if (
+            not entry.children
+            and entry.gpu_lease is None
+            and entry.cpu_lease is None
+            and entry.active_transfer_id is None
+            and not entry.restore_waiters
+            and self._prefix_tree._entries_by_id.get(entry.entry_id) is entry
+        ):
+            self._discard_entry(entry.entry_id)
+
+    def drop_pressure_gpu_cache(
+        self,
+        *,
+        protected: set[GpuLease] | None = None,
+        free_blocks: int = 1,
+    ) -> int:
+        """Synchronously drop GPU-only cache copies until a target is free."""
+
+        target = min(max(free_blocks, 0), len(self.blocks))
+        dropped = 0
+        while len(self.free_block_ids) < target:
+            entry = self._cold_gpu_cache_entry(
+                require_cpu_residency=False,
+                protected=protected,
+            )
+            if entry is None:
+                break
+            self._detach_gpu_lease(entry.entry_id)
+            self._discard_empty_leaf(entry)
+            dropped += 1
+        return dropped
+
+    def drop_allocation_gpu_cache(self, seq: Sequence) -> int:
+        """Drop unprotected GPU-only cache pages blocking one allocation."""
+
+        entry_ids, matched_tokens = self._match_sequence_gpu_prefix(
+            seq,
+            touch=False,
+        )
+        full_blocks = matched_tokens // self.block_size
+        protected = {
+            self._resolve_gpu_lease(entry_id) for entry_id in entry_ids
+        }
+        return self.drop_pressure_gpu_cache(
+            protected=protected,
+            free_blocks=seq.num_blocks - full_blocks,
+        )
 
     def drop_offloaded_gpu(self, action: KVTransferAction) -> bool:
         """Detach a completed dual-resident copy only when it frees the page."""
@@ -732,12 +869,14 @@ class PrefixBlockManager:
                 or transaction.action.entry_epoch != entry.entry_epoch
             ):
                 return None, False
+            self._touch_cpu_entry(entry)
             self._add_restore_waiter(entry, waiter_id)
             return transaction.action, False
         if entry.cpu_lease is None:
             return None, False
 
         cpu_lease = entry.cpu_lease
+        self._touch_cpu_entry(entry)
         if not pool.try_pin_for_transfer(cpu_lease):
             return None, False
         gpu_lease = self._reserve_hidden_gpu_lease()
@@ -1025,6 +1164,7 @@ class PrefixBlockManager:
         except BaseException:
             self._converge_offload_commit(transaction, entry)
             raise
+        self._touch_cpu_entry(entry)
         return True
 
     def _converge_offload_commit(
@@ -1069,6 +1209,13 @@ class PrefixBlockManager:
         elif entry.active_transfer_id is not None:
             raise RuntimeError("failed D2H commit replaced the active transfer")
         self._pending_transfers.pop(action.transfer_id, None)
+        if (
+            entry.cpu_lease == action.cpu_lease
+            and self._prefix_tree._entry_id_by_cpu_lease.get(
+                action.cpu_lease
+            ) == action.entry_id
+        ):
+            self._touch_cpu_entry(entry)
 
     def _settle_offload_gpu_pin(self, action: KVTransferAction) -> None:
         block_id, generation = action.gpu_lease
@@ -1332,6 +1479,27 @@ class PrefixBlockManager:
             remaining -= width
         return tuple(ready), ready_tokens
 
+    def _match_sequence_gpu_prefix(
+        self,
+        seq: Sequence,
+        *,
+        touch: bool,
+    ) -> tuple[tuple[PrefixEntryId, ...], int]:
+        entry_ids, matched_tokens = self._match_gpu_prefix(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            touch=touch,
+        )
+        if seq.seq_id in self._restore_recompute:
+            full_blocks, partial_tokens = divmod(
+                matched_tokens,
+                self.block_size,
+            )
+            if partial_tokens:
+                entry_ids = entry_ids[:full_blocks]
+                matched_tokens = full_blocks * self.block_size
+        return entry_ids, matched_tokens
+
     def _detach_gpu_residency_if_indexed(self, gpu_lease: GpuLease) -> None:
         entry_id = self._prefix_tree._entry_id_by_gpu_lease.get(gpu_lease)
         if entry_id is None:
@@ -1401,19 +1569,10 @@ class PrefixBlockManager:
             raise RuntimeError("Sequence already owns KV cache state")
         if seq.seq_id in self._pending_cows:
             raise RuntimeError("Sequence already has a pending COW transaction")
-        entry_ids, matched_tokens = self._match_gpu_prefix(
-            seq.prompt_token_ids,
-            self.default_namespace,
+        entry_ids, matched_tokens = self._match_sequence_gpu_prefix(
+            seq,
             touch=True,
         )
-        if seq.seq_id in self._restore_recompute:
-            full_blocks, partial_tokens = divmod(
-                matched_tokens,
-                self.block_size,
-            )
-            if partial_tokens:
-                entry_ids = entry_ids[:full_blocks]
-                matched_tokens = full_blocks * self.block_size
         gpu_leases = tuple(self._resolve_gpu_lease(entry_id) for entry_id in entry_ids)
         full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
         direct_leases = gpu_leases[:full_blocks]

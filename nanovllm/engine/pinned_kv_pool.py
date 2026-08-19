@@ -102,6 +102,14 @@ class PinnedKVPool:
     def inflight_bytes(self) -> int:
         return self._inflight_transfers * self.page_bytes
 
+    @property
+    def has_transfer_credit(self) -> bool:
+        return (
+            self._inflight_transfers < self.max_inflight_transfers
+            and self.inflight_bytes + self.page_bytes
+            <= self.max_inflight_bytes
+        )
+
     def try_reserve(self) -> HostLease | None:
         if not self._free_slot_ids or not self._try_acquire_transfer_credit():
             return None
@@ -173,9 +181,7 @@ class PinnedKVPool:
         return slot
 
     def _try_acquire_transfer_credit(self) -> bool:
-        if self._inflight_transfers >= self.max_inflight_transfers:
-            return False
-        if self.inflight_bytes + self.page_bytes > self.max_inflight_bytes:
+        if not self.has_transfer_credit:
             return False
         self._inflight_transfers += 1
         return True

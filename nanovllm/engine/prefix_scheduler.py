@@ -71,6 +71,15 @@ class PrefixScheduler(Scheduler):
             raise
 
     def _build_schedule(self) -> SchedulerOutput:
+        resume_turn = self._single_slot_resume_turn
+        for _ in range(len(self.block_manager.blocks) + 1):
+            self._single_slot_resume_turn = resume_turn
+            output = self._build_schedule_once()
+            if output is not None:
+                return output
+        raise RuntimeError("GPU cache drop retry limit was exceeded")
+
+    def _build_schedule_once(self) -> SchedulerOutput | None:
         tier_enabled = self.block_manager.pinned_kv_pool is not None
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
         restore_blocked: tuple[Sequence, ...] = ()
@@ -158,7 +167,10 @@ class PrefixScheduler(Scheduler):
                     batches.append(decode)
 
         if not batches:
+            if not self.waiting and not self.running:
+                raise RuntimeError("no request is available to schedule")
             action = None
+            dropped = 0
             if self.block_manager.pinned_kv_pool is not None:
                 if blocked_allocations:
                     action = self.block_manager.prepare_allocation_offload(
@@ -170,6 +182,14 @@ class PrefixScheduler(Scheduler):
                     return SchedulerOutput((), (action,))
                 if self.block_manager.has_pending_transfers():
                     return SchedulerOutput(())
+                if blocked_allocations:
+                    dropped = self.block_manager.drop_allocation_gpu_cache(
+                        blocked_allocations[0]
+                    )
+                else:
+                    dropped = self.block_manager.drop_pressure_gpu_cache()
+                if dropped:
+                    return None
             raise RuntimeError("no request can make progress under current KV capacity")
 
         output = SchedulerOutput(tuple(batches))
