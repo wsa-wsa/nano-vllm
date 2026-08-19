@@ -35,6 +35,7 @@ class TierCacheStats:
     )
     h2d_observation: list[int] = field(default_factory=lambda: [0] * 4)
     prefill_observation: list[int] = field(default_factory=lambda: [0] * 4)
+    readonly_observation: list[int] = field(default_factory=lambda: [0] * 4)
     recompute_after_failure: int = 0
     cpu_evictions: int = 0
     gpu_evictions: int = 0
@@ -96,6 +97,19 @@ class TierCacheStats:
         stats[2] += duration_us
         stats[3] = estimate
 
+    def record_readonly_observation(
+        self,
+        context_tokens: int,
+        duration_us: int,
+        estimate_us: int,
+    ) -> None:
+        if context_tokens <= 0 or duration_us <= 0 or estimate_us <= 0:
+            raise ValueError("tier observations must be positive")
+        self.readonly_observation[0] += 1
+        self.readonly_observation[1] += context_tokens
+        self.readonly_observation[2] += duration_us
+        self.readonly_observation[3] = estimate_us
+
     def snapshot(self, **gauges) -> dict[str, object]:
         return {
             "enabled": True,
@@ -112,6 +126,12 @@ class TierCacheStats:
             "observations": {
                 "h2d": self._observation(False),
                 "prefill": self._observation(True),
+                "readonly_query": {
+                    "samples": self.readonly_observation[0],
+                    "context_tokens": self.readonly_observation[1],
+                    "duration_us": self.readonly_observation[2],
+                    "estimate_us": self.readonly_observation[3],
+                },
             },
         }
 

@@ -582,6 +582,19 @@ class PrefixBlockManager:
                 estimate_per_second,
             )
 
+    def record_readonly_observation(
+        self,
+        context_tokens: int,
+        duration_us: int,
+        estimate_us: int,
+    ) -> None:
+        if self.pinned_kv_pool is not None:
+            self._tier_stats.record_readonly_observation(
+                context_tokens,
+                duration_us,
+                estimate_us,
+            )
+
     def _transfer_payload_bytes(self, action: KVTransferAction) -> int:
         pool = self._require_pinned_pool()
         return (
@@ -1155,7 +1168,7 @@ class PrefixBlockManager:
         candidate = self._sequence_restore_entry(seq)
         if candidate is None:
             return None, False
-        entry, matched_width = candidate
+        entry, matched_width, _ = candidate
         if entry.active_transfer_id is not None:
             if (
                 matched_width < self.block_size
@@ -1187,8 +1200,8 @@ class PrefixBlockManager:
     def sequence_materialization_cost(
         self,
         seq: Sequence,
-    ) -> tuple[int, int, bool] | None:
-        """Return H2D bytes, saved tokens, and compatible active-H2D state."""
+    ) -> tuple[int, int, bool, bool] | None:
+        """Return H2D cost inputs and whether restore finishes the Prompt."""
 
         pool = self.pinned_kv_pool
         if seq.seq_id in self._restore_recompute:
@@ -1196,7 +1209,7 @@ class PrefixBlockManager:
         candidate = self._sequence_restore_entry(seq)
         if pool is None or candidate is None:
             return None
-        entry, matched_width = candidate
+        entry, matched_width, finishes_prompt = candidate
         restore_bytes = (
             pool.page_bytes * len(entry.block_tokens) + self.block_size - 1
         ) // self.block_size
@@ -1207,7 +1220,7 @@ class PrefixBlockManager:
             and transaction.action.entry_id == entry.entry_id
             and transaction.action.entry_epoch == entry.entry_epoch
         )
-        return restore_bytes, matched_width, active_h2d
+        return restore_bytes, matched_width, active_h2d, finishes_prompt
 
     def cancel_sequence_restores(self, seq: Sequence) -> int:
         if self.pinned_kv_pool is None:
@@ -1223,7 +1236,7 @@ class PrefixBlockManager:
     def _sequence_restore_entry(
         self,
         seq: Sequence,
-    ) -> tuple[_PrefixEntry, int] | None:
+    ) -> tuple[_PrefixEntry, int, bool] | None:
         entry_ids, logical_tokens = self._prefix_tree.match_entries(
             seq.prompt_token_ids,
             self.default_namespace,
@@ -1242,7 +1255,14 @@ class PrefixBlockManager:
                 if self._generation_of(block_id) == generation:
                     continue
                 return None
-            return (entry, width) if entry.cpu_lease is not None else None
+            if entry.cpu_lease is None:
+                return None
+            consumed = logical_tokens - remaining
+            finishes_prompt = (
+                consumed == seq.num_prompt_tokens
+                and seq.num_tokens == seq.num_prompt_tokens
+            )
+            return entry, width, finishes_prompt
         return None
 
     def _admit_partial_restore(

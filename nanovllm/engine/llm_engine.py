@@ -139,9 +139,24 @@ class LLMEngine:
                 if tier_enabled and batch.is_prefill and batch.sample_targets
                 else 0
             )
+            readonly_context_tokens = 0
+            if (
+                tier_enabled
+                and batch.is_prefill
+                and len(batch.sequences) == 1
+                and len(batch.sample_targets) == 1
+            ):
+                plan = batch.sequences[0]
+                if (
+                    plan.query_token_count == 1
+                    and not plan.write_kv
+                    and plan.cached_tokens_after
+                    == plan.sequence.num_prompt_tokens
+                ):
+                    readonly_context_tokens = plan.cached_tokens_after
             started_ns = None
             try:
-                if observed_prefill_tokens:
+                if observed_prefill_tokens or readonly_context_tokens:
                     started_ns = perf_counter_ns()
                 result = self.model_runner.call("run_batch", batch)
                 finished_ns = (
@@ -155,8 +170,14 @@ class LLMEngine:
                         1,
                         (finished_ns - started_ns + 999) // 1_000,
                     )
+                if observed_prefill_tokens:
                     self.scheduler.observe_prefill(
                         observed_prefill_tokens,
+                        duration_us,
+                    )
+                elif readonly_context_tokens:
+                    self.scheduler.observe_readonly_query(
+                        readonly_context_tokens,
                         duration_us,
                     )
             except BaseException:

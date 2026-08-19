@@ -27,6 +27,7 @@ class MaterializationSnapshot:
     join_admissible: bool = False
     restore_admissible: bool = True
     capacity_wait: bool = False
+    needs_readonly_query: bool = False
 
     def __post_init__(self) -> None:
         if self.restore_bytes <= 0:
@@ -88,6 +89,7 @@ class KVMaterializationPolicy:
         h2d_bytes_per_second: int = 12_000_000_000,
         prefill_tokens_per_second: int = 20_000,
         h2d_fixed_overhead_us: int = 20,
+        readonly_query_us: int = 1,
         restore_hysteresis_percent: int = 10,
         ewma_sample_weight: int = 1,
         ewma_weight_scale: int = 4,
@@ -107,6 +109,13 @@ class KVMaterializationPolicy:
             prefill_tokens_per_second,
             1,
             1_000_000_000,
+            ewma_sample_weight,
+            ewma_weight_scale,
+        )
+        self.readonly_query_latency = BoundedEWMA(
+            readonly_query_us,
+            1,
+            10_000_000,
             ewma_sample_weight,
             ewma_weight_scale,
         )
@@ -168,6 +177,8 @@ class KVMaterializationPolicy:
             snapshot.restore_bytes * 1_000_000,
             self.h2d_bandwidth.value,
         )
+        if snapshot.needs_readonly_query:
+            restore_us += self.readonly_query_latency.value
         recompute_us = self._ceil_div(
             snapshot.recompute_tokens * 1_000_000,
             self.prefill_throughput.value,
@@ -186,3 +197,6 @@ class KVMaterializationPolicy:
             raise ValueError("Prefill observation must be positive")
         measured = max(1, token_count * 1_000_000 // duration_us)
         return self.prefill_throughput.observe(measured)
+
+    def observe_readonly_query(self, duration_us: int) -> int:
+        return self.readonly_query_latency.observe(duration_us)

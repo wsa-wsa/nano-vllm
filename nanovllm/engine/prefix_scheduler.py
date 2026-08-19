@@ -101,6 +101,23 @@ class PrefixScheduler(Scheduler):
         )
         return estimate
 
+    def observe_readonly_query(
+        self,
+        context_tokens: int,
+        duration_us: int,
+    ) -> int | None:
+        if self.materialization_policy is None:
+            return None
+        estimate = self.materialization_policy.observe_readonly_query(
+            duration_us,
+        )
+        self.block_manager.record_readonly_observation(
+            context_tokens,
+            duration_us,
+            estimate,
+        )
+        return estimate
+
     def handle_recoverable_restore_failure(
         self,
         action: KVTransferAction,
@@ -121,21 +138,25 @@ class PrefixScheduler(Scheduler):
             if seq is None:
                 continue
             cost = self.block_manager.sequence_materialization_cost(seq)
-            restore_bytes, recompute_tokens = (
-                cost[:2]
-                if cost is not None
-                else (
+            if cost is not None:
+                restore_bytes, recompute_tokens, _, needs_readonly = cost
+            else:
+                restore_bytes, recompute_tokens, needs_readonly = (
                     (
                         pool.page_bytes * action.valid_tokens
                         + self.block_size - 1
                     ) // self.block_size,
                     action.valid_tokens,
+                    False,
                 )
-            )
             if not self.block_manager.choose_sequence_recompute(seq):
                 continue
             restore_us, recompute_us = policy.estimate(
-                MaterializationSnapshot(restore_bytes, recompute_tokens)
+                MaterializationSnapshot(
+                    restore_bytes,
+                    recompute_tokens,
+                    needs_readonly_query=needs_readonly,
+                )
             )
             decisions.append((
                 seq.seq_id,
@@ -441,7 +462,12 @@ class PrefixScheduler(Scheduler):
                 cost = self.block_manager.sequence_materialization_cost(seq)
                 if cost is None:
                     continue
-                restore_bytes, recompute_tokens, active_h2d = cost
+                (
+                    restore_bytes,
+                    recompute_tokens,
+                    active_h2d,
+                    needs_readonly,
+                ) = cost
                 if seq.seq_id not in primary_ids and not active_h2d:
                     continue
                 preferred = None
@@ -450,6 +476,7 @@ class PrefixScheduler(Scheduler):
                         MaterializationSnapshot(
                             restore_bytes,
                             recompute_tokens,
+                            needs_readonly_query=needs_readonly,
                         )
                     )
                     if preferred.kind is MaterializationKind.RECOMPUTE:
@@ -475,6 +502,7 @@ class PrefixScheduler(Scheduler):
                                 restore_bytes,
                                 recompute_tokens,
                                 join_admissible=True,
+                                needs_readonly_query=needs_readonly,
                             )
                         )
                     decisions.append((seq.seq_id, decision))
@@ -503,6 +531,7 @@ class PrefixScheduler(Scheduler):
                             still_needs_restore
                             and self.block_manager.has_pending_transfers()
                         ),
+                        needs_readonly_query=needs_readonly,
                     )
                 )
                 decisions.append((seq.seq_id, decision))
