@@ -132,39 +132,26 @@ class KVMaterializationPolicy:
     ) -> MaterializationDecision:
         restore_us, recompute_us = self.estimate(snapshot)
         if snapshot.join_admissible:
-            return MaterializationDecision(
-                MaterializationKind.JOIN_RESTORE,
-                MaterializationReason.COMPATIBLE_INFLIGHT,
-                restore_us,
-                recompute_us,
-            )
-        if not snapshot.restore_admissible:
+            kind = MaterializationKind.JOIN_RESTORE
+            reason = MaterializationReason.COMPATIBLE_INFLIGHT
+        elif not snapshot.restore_admissible:
             if snapshot.capacity_wait:
-                return MaterializationDecision(
-                    MaterializationKind.WAIT_CAPACITY,
-                    MaterializationReason.CAPACITY_PENDING,
-                    restore_us,
-                    recompute_us,
-                )
-            return MaterializationDecision(
-                MaterializationKind.RECOMPUTE,
-                MaterializationReason.CAPACITY_UNAVAILABLE,
-                restore_us,
-                recompute_us,
-            )
-        restore_limit = (
+                kind = MaterializationKind.WAIT_CAPACITY
+                reason = MaterializationReason.CAPACITY_PENDING
+            else:
+                kind = MaterializationKind.RECOMPUTE
+                reason = MaterializationReason.CAPACITY_UNAVAILABLE
+        elif restore_us * 100 <= (
             recompute_us * (100 - self.restore_hysteresis_percent)
-        )
-        if restore_us * 100 <= restore_limit:
-            return MaterializationDecision(
-                MaterializationKind.RESTORE,
-                MaterializationReason.RESTORE_FASTER,
-                restore_us,
-                recompute_us,
-            )
+        ):
+            kind = MaterializationKind.RESTORE
+            reason = MaterializationReason.RESTORE_FASTER
+        else:
+            kind = MaterializationKind.RECOMPUTE
+            reason = MaterializationReason.RECOMPUTE_FASTER
         return MaterializationDecision(
-            MaterializationKind.RECOMPUTE,
-            MaterializationReason.RECOMPUTE_FASTER,
+            kind,
+            reason,
             restore_us,
             recompute_us,
         )

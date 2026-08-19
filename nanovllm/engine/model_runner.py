@@ -397,12 +397,6 @@ class ModelRunner:
             raise first_failure
         return tuple(action.transaction_id for action in actions)
 
-    def prepare_prefill(self, seqs: list[Sequence]):
-        return self._prepare_scheduled(self._legacy_batch(seqs, True), False)
-
-    def prepare_decode(self, seqs: list[Sequence]):
-        return self._prepare_scheduled(self._legacy_batch(seqs, False), True)
-
     def _legacy_batch(self, seqs: list[Sequence], is_prefill: bool) -> SchedulerBatch:
         """Adapt Legacy sequences to the shared execution snapshot."""
 
@@ -486,12 +480,6 @@ class ModelRunner:
         )
         return input_ids, positions
 
-    def prepare_scheduled_prefill(self, batch: SchedulerBatch):
-        return self._prepare_scheduled(batch, False)
-
-    def prepare_scheduled_decode(self, batch: SchedulerBatch):
-        return self._prepare_scheduled(batch, True)
-
     def prepare_scheduled_sample(self, batch: SchedulerBatch):
         return self.prepare_sample([
             batch.sequences[target.sequence_index].sequence
@@ -523,7 +511,10 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        input_ids, positions = self._prepare_scheduled(
+            self._legacy_batch(seqs, is_prefill),
+            paged=not is_prefill,
+        )
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
@@ -555,10 +546,10 @@ class ModelRunner:
             use_paged_single_query = all(
                 plan.query_token_count == 1 for plan in batch.sequences
             )
-            if batch.is_prefill and not use_paged_single_query:
-                input_ids, positions = self.prepare_scheduled_prefill(batch)
-            else:
-                input_ids, positions = self.prepare_scheduled_decode(batch)
+            input_ids, positions = self._prepare_scheduled(
+                batch,
+                paged=not batch.is_prefill or use_paged_single_query,
+            )
             temperatures = (
                 self.prepare_scheduled_sample(batch)
                 if self.rank == 0 and batch.sample_targets

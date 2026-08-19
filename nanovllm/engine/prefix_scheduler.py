@@ -58,7 +58,6 @@ class PrefixScheduler(Scheduler):
         )
         self._batch_ids = count(1)
         self._inflight: dict[int, SchedulerBatch] = {}
-        self.executed_prefill_query_tokens = 0
         self.prefix_coalescer = PrefixCoalescer(
             getattr(config, "prefix_coalescing_min_tokens", 256),
             min_saved_tokens=getattr(
@@ -684,10 +683,6 @@ class PrefixScheduler(Scheduler):
                 self.running.remove(seq)
                 self.running.append(seq)
 
-        if batch.is_prefill:
-            self.executed_prefill_query_tokens += sum(
-                plan.query_token_count for plan in batch.sequences
-            )
         del self._inflight[batch.batch_id]
         return finished
 
