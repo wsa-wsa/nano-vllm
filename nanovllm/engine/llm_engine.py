@@ -64,14 +64,18 @@ class LLMEngine:
         finished = []
         for batch_index, batch in enumerate(scheduler_output.batches):
             try:
-                result = self.model_runner.call("run_batch", batch)
-                finished.extend(self.scheduler.commit_batch(batch, result))
+                result = self.model_runner.call("execute_model", batch)
+                finished.extend(self.scheduler.update_from_output(batch, result))
             except BaseException:
                 for pending in reversed(scheduler_output.batches[batch_index:]):
                     if pending.batch_id in self.scheduler._inflight:
-                        self.scheduler.rollback_batch(pending)
+                        self.scheduler.rollback(pending)
                 raise
-        if scheduler_output.num_prefill_query_tokens:
+        batches = scheduler_output.batches
+        decode_only = len(batches) == 1 and not batches[0].is_prefill
+        if decode_only:
+            num_tokens = -len(batches[0].sequences)
+        elif scheduler_output.num_prefill_query_tokens:
             num_tokens = scheduler_output.num_prefill_query_tokens
         else:
             num_tokens = -scheduler_output.num_sequences

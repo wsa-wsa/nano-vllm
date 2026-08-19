@@ -21,15 +21,15 @@ class BatchPhase(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class COWAction:
-    """A pinned partial-page copy committed only after a successful forward."""
+class BlockCopy:
+    """Partial-page copy guarded by physical block generations."""
 
-    transaction_id: int
-    sequence_id: int
-    logical_block_index: int
+    copy_id: int
+    seq_id: int
+    block_index: int
     source_block_id: int
     destination_block_id: int
-    valid_tokens: int
+    num_tokens: int
     source_generation: int
     destination_generation: int
 
@@ -40,11 +40,11 @@ class ScheduledSequence:
 
     sequence: Sequence
     query_start: int
-    valid_block_ids: tuple[int, ...]
-    slot_mapping: tuple[int, ...]
+    block_ids: tuple[int, ...]
+    slot_mapping: tuple[int, ...] | range
 
     @property
-    def sequence_id(self) -> int:
+    def seq_id(self) -> int:
         return self.sequence.seq_id
 
     @property
@@ -63,7 +63,6 @@ class ScheduledSequence:
     def from_sequence(
         cls,
         sequence: Sequence,
-        *,
         block_size: int,
         query_start: int,
         query_token_count: int,
@@ -76,19 +75,39 @@ class ScheduledSequence:
         pages = tuple(sequence.block_table[:num_pages])
         if len(pages) != num_pages:
             raise RuntimeError("Sequence does not own every effective KV page")
-        if write_kv:
-            slots = tuple(
-                pages[index // block_size] * block_size + index % block_size
-                for index in range(query_start, query_start + query_token_count)
-            )
-        else:
+        if not write_kv:
             slots = (-1,) * query_token_count
-        return cls(
-            sequence,
-            query_start,
-            pages,
-            slots,
-        )
+        elif not query_token_count:
+            slots = ()
+        else:
+            first_page = query_start // block_size
+            last_page = (cached_tokens_after - 1) // block_size
+            touched_pages = pages[first_page:last_page + 1]
+            first_block = touched_pages[0]
+            contiguous = True
+            for offset, block_id in enumerate(touched_pages):
+                if block_id != first_block + offset:
+                    contiguous = False
+                    break
+            if contiguous:
+                first_slot = first_block * block_size + query_start % block_size
+                slots = range(first_slot, first_slot + query_token_count)
+            else:
+                slots = tuple(
+                    pages[index // block_size] * block_size + index % block_size
+                    for index in range(query_start, query_start + query_token_count)
+                )
+        return cls(sequence, query_start, pages, slots)
+
+    @classmethod
+    def for_decode(cls, sequence: Sequence, block_size: int) -> ScheduledSequence:
+        block_ids = tuple(sequence.block_table)
+        expected_pages = (sequence.num_tokens + block_size - 1) // block_size
+        if len(block_ids) != expected_pages:
+            raise RuntimeError("Sequence does not own every Decode KV page")
+        query_start = sequence.num_tokens - 1
+        slot = block_ids[-1] * block_size + query_start % block_size
+        return cls(sequence, query_start, block_ids, (slot,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,13 +117,13 @@ class SampleTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class SchedulerBatch:
+class ScheduleBatch:
     """One homogeneous sub-forward and its transactional side effects."""
 
     batch_id: int
     phase: BatchPhase
     sequences: tuple[ScheduledSequence, ...]
-    cow_actions: tuple[COWAction, ...] = ()
+    block_copies: tuple[BlockCopy, ...] = ()
     sample_targets: tuple[SampleTarget, ...] = ()
 
     @property
@@ -114,17 +133,19 @@ class SchedulerBatch:
 
 @dataclass(frozen=True, slots=True)
 class SchedulerOutput:
-    batches: tuple[SchedulerBatch, ...]
+    batches: tuple[ScheduleBatch, ...]
 
     @property
     def num_query_tokens(self) -> int:
-        return sum(plan.query_token_count for batch in self.batches
-                   for plan in batch.sequences)
+        return sum(item.query_token_count for batch in self.batches for item in batch.sequences)
 
     @property
     def num_prefill_query_tokens(self) -> int:
-        return sum(plan.query_token_count for batch in self.batches if batch.is_prefill
-                   for plan in batch.sequences)
+        return sum(
+            seq.query_token_count
+            for batch in self.batches if batch.is_prefill
+            for seq in batch.sequences
+        )
 
     @property
     def num_sequences(self) -> int:
@@ -132,17 +153,17 @@ class SchedulerOutput:
 
 
 @dataclass(frozen=True, slots=True)
-class RunnerOutput:
+class ModelRunnerOutput:
     batch_id: int
     samples: tuple[tuple[int, int], ...]
-    completed_cow_transaction_ids: tuple[int, ...]
+    completed_copy_ids: tuple[int, ...]
 
 
-class KVBlockCopyAdapter(Protocol):
+class BlockCopyCallback(Protocol):
     """Return an optional completion whose ``wait`` quiesces async work."""
 
     def __call__(
         self,
         kv_cache: torch.Tensor,
-        action: COWAction,
+        action: BlockCopy,
     ) -> object | None: ...
