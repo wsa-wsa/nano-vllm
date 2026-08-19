@@ -11,7 +11,8 @@ from nanovllm.engine.sequence import Sequence
 
 
 TokenBlock = tuple[int, ...]
-BlockIdentity = tuple[int, int]
+PrefixEntryId = int
+GpuLease = tuple[int, int]
 
 
 @dataclass(slots=True)
@@ -22,31 +23,30 @@ class _COWTransaction:
 
 @dataclass(eq=False, slots=True)
 class _PrefixEntry:
+    entry_id: PrefixEntryId
+    entry_epoch: int
     namespace: Hashable | None
     parent: _PrefixEntry | None
     block_tokens: TokenBlock
-    block_id: int
-    block_generation: int
+    gpu_lease: GpuLease
     last_access: int = 0
     children: dict[TokenBlock, _PrefixEntry] = field(default_factory=dict)
 
-    @property
-    def identity(self) -> BlockIdentity:
-        return self.block_id, self.block_generation
-
 
 class _BlockPrefixTree:
-    """Index successfully published Prompt KV by physical cache page.
+    """Index successfully published Prompt KV by stable entry ID.
 
-    Each entry owns one physical generation. Partial pages remain leaves, so
-    this is a block-oriented prefix tree rather than a split/merge Radix Tree.
+    Phase 1 keeps every entry on one GPU lease. Partial pages remain leaves,
+    so this is a block-oriented prefix tree rather than a split/merge Radix Tree.
     """
 
     def __init__(self, block_size: int):
         self.block_size = block_size
         self._roots: dict[Hashable | None, dict[TokenBlock, _PrefixEntry]] = {}
-        self._nodes_by_identity: dict[BlockIdentity, _PrefixEntry] = {}
-        self._eviction_heap: list[tuple[int, BlockIdentity, _PrefixEntry]] = []
+        self._entries_by_id: dict[PrefixEntryId, _PrefixEntry] = {}
+        self._entry_id_by_gpu_lease: dict[GpuLease, PrefixEntryId] = {}
+        self._next_entry_id = count(1)
+        self._eviction_heap: list[tuple[int, PrefixEntryId, _PrefixEntry]] = []
         self._clock = 0
 
     def match(
@@ -56,8 +56,8 @@ class _BlockPrefixTree:
         generation_of: Callable[[int], int],
         *,
         touch: bool = True,
-    ) -> tuple[tuple[BlockIdentity, ...], int]:
-        matched: list[BlockIdentity] = []
+    ) -> tuple[tuple[PrefixEntryId, ...], int]:
+        matched: list[PrefixEntryId] = []
         parent: _PrefixEntry | None = None
         offset = 0
         while offset < len(token_ids):
@@ -69,9 +69,10 @@ class _BlockPrefixTree:
             )
             best: tuple[_PrefixEntry, int] | None = None
             for node in children.values():
+                block_id, generation = node.gpu_lease
                 if (
-                    generation_of(node.block_id) != node.block_generation
-                    or self._nodes_by_identity.get(node.identity) is not node
+                    generation_of(block_id) != generation
+                    or not self._is_indexed(node)
                 ):
                     continue
                 width = next(
@@ -89,7 +90,7 @@ class _BlockPrefixTree:
             node, width = best
             if touch:
                 self._touch(node)
-            matched.append(node.identity)
+            matched.append(node.entry_id)
             offset += width
             if width < self.block_size:
                 break
@@ -102,13 +103,13 @@ class _BlockPrefixTree:
         block_ids: TokenSequence[int],
         namespace: Hashable | None,
         generation_of: Callable[[int], int],
-    ) -> tuple[BlockIdentity, ...]:
+    ) -> tuple[PrefixEntryId, ...]:
         published_blocks = min(
             (len(token_ids) + self.block_size - 1) // self.block_size,
             len(block_ids),
         )
         parent: _PrefixEntry | None = None
-        added: list[BlockIdentity] = []
+        added: list[PrefixEntryId] = []
         for logical_index in range(published_blocks):
             start = logical_index * self.block_size
             key = tuple(token_ids[start:start + self.block_size])
@@ -119,9 +120,10 @@ class _BlockPrefixTree:
             )
             node = children.get(key)
             if node is not None:
+                block_id, generation = node.gpu_lease
                 if (
-                    generation_of(node.block_id) != node.block_generation
-                    or self._nodes_by_identity.get(node.identity) is not node
+                    generation_of(block_id) != generation
+                    or not self._is_indexed(node)
                 ):
                     raise RuntimeError("stale physical generation in block prefix tree")
                 self._touch(node)
@@ -129,9 +131,14 @@ class _BlockPrefixTree:
                 continue
 
             block_id = int(block_ids[logical_index])
-            identity = block_id, generation_of(block_id)
-            node = self._nodes_by_identity.get(identity)
-            if node is not None:
+            gpu_lease = block_id, generation_of(block_id)
+            entry_id = self._entry_id_by_gpu_lease.get(gpu_lease)
+            if entry_id is not None:
+                node = self._entries_by_id.get(entry_id)
+                if node is None or node.gpu_lease != gpu_lease:
+                    raise RuntimeError(
+                        "block prefix tree lease mapping is inconsistent"
+                    )
                 if (
                     node.namespace != namespace
                     or node.parent is not parent
@@ -140,34 +147,49 @@ class _BlockPrefixTree:
                     or node.children
                 ):
                     raise RuntimeError(
-                        f"physical block generation {identity} already indexes another prefix"
+                        f"GPU lease {gpu_lease} already indexes another prefix"
                     )
                 if children.get(node.block_tokens) is not node:
-                    raise RuntimeError("block prefix tree parent/child mapping is inconsistent")
+                    raise RuntimeError(
+                        "block prefix tree parent/child mapping is inconsistent"
+                    )
                 del children[node.block_tokens]
                 node.block_tokens = key
+                node.entry_epoch += 1
                 children[key] = node
                 self._touch(node)
                 parent = node
                 continue
+            entry_id = next(self._next_entry_id)
             node = _PrefixEntry(
+                entry_id=entry_id,
+                entry_epoch=0,
                 namespace=namespace,
                 parent=parent,
                 block_tokens=key,
-                block_id=block_id,
-                block_generation=identity[1],
+                gpu_lease=gpu_lease,
             )
             children[key] = node
-            self._nodes_by_identity[identity] = node
+            self._entries_by_id[entry_id] = node
+            self._entry_id_by_gpu_lease[gpu_lease] = entry_id
             self._touch(node)
-            added.append(identity)
+            added.append(entry_id)
             parent = node
         return tuple(added)
 
-    def discard_identity(self, identity: BlockIdentity) -> None:
-        node = self._nodes_by_identity.get(identity)
-        if node is None:
+    def entry(self, entry_id: PrefixEntryId) -> _PrefixEntry:
+        node = self._entries_by_id.get(entry_id)
+        if node is None or not self._is_indexed(node):
+            raise RuntimeError("prefix entry is stale or inconsistent")
+        return node
+
+    def discard_gpu_lease(self, gpu_lease: GpuLease) -> None:
+        entry_id = self._entry_id_by_gpu_lease.get(gpu_lease)
+        if entry_id is None:
             return
+        node = self._entries_by_id.get(entry_id)
+        if node is None or node.gpu_lease != gpu_lease:
+            raise RuntimeError("block prefix tree lease mapping is inconsistent")
         if node.children:
             raise RuntimeError("cannot discard a non-leaf prefix node")
         siblings = (
@@ -178,44 +200,46 @@ class _BlockPrefixTree:
         if siblings.get(node.block_tokens) is not node:
             raise RuntimeError("block prefix tree parent/child mapping is inconsistent")
         del siblings[node.block_tokens]
-        del self._nodes_by_identity[identity]
+        del self._entries_by_id[entry_id]
+        del self._entry_id_by_gpu_lease[gpu_lease]
         if node.parent is None and not siblings:
             del self._roots[node.namespace]
 
     def evict_leaf(
         self,
-        protected: set[BlockIdentity] | None = None,
-    ) -> BlockIdentity:
+        protected: set[GpuLease] | None = None,
+    ) -> GpuLease | None:
         protected = protected or set()
-        deferred: list[tuple[int, BlockIdentity, _PrefixEntry]] = []
+        deferred: list[tuple[int, PrefixEntryId, _PrefixEntry]] = []
         while self._eviction_heap:
             entry = heapq.heappop(self._eviction_heap)
             stamp, _, node = entry
-            identity = node.identity
+            gpu_lease = node.gpu_lease
             if (
-                self._nodes_by_identity.get(identity) is not node
+                not self._is_indexed(node)
                 or node.last_access != stamp
                 or node.children
             ):
                 continue
-            if identity in protected:
+            if gpu_lease in protected:
                 deferred.append(entry)
                 continue
             parent = node.parent
-            self.discard_identity(identity)
+            self.discard_gpu_lease(gpu_lease)
             if parent is not None and not parent.children:
                 self._push_eviction_candidate(parent)
             for candidate in deferred:
                 heapq.heappush(self._eviction_heap, candidate)
-            return identity
+            return gpu_lease
         for candidate in deferred:
             heapq.heappush(self._eviction_heap, candidate)
-        raise RuntimeError("block prefix tree has no evictable leaf")
+        return None
 
-    def clear(self) -> tuple[BlockIdentity, ...]:
-        removed = tuple(self._nodes_by_identity)
+    def clear(self) -> tuple[GpuLease, ...]:
+        removed = tuple(self._entry_id_by_gpu_lease)
         self._roots.clear()
-        self._nodes_by_identity.clear()
+        self._entries_by_id.clear()
+        self._entry_id_by_gpu_lease.clear()
         self._eviction_heap.clear()
         return removed
 
@@ -224,10 +248,16 @@ class _BlockPrefixTree:
         node.last_access = self._clock
         self._push_eviction_candidate(node)
 
+    def _is_indexed(self, node: _PrefixEntry) -> bool:
+        return (
+            self._entries_by_id.get(node.entry_id) is node
+            and self._entry_id_by_gpu_lease.get(node.gpu_lease) == node.entry_id
+        )
+
     def _push_eviction_candidate(self, node: _PrefixEntry) -> None:
         heapq.heappush(
             self._eviction_heap,
-            (node.last_access, node.identity, node),
+            (node.last_access, node.entry_id, node),
         )
 
 
@@ -277,6 +307,13 @@ class PrefixBlockManager:
     def _generation_of(self, block_id: int) -> int:
         return self.blocks[block_id].generation
 
+    def _resolve_gpu_lease(self, entry_id: PrefixEntryId) -> GpuLease:
+        gpu_lease = self._prefix_tree.entry(entry_id).gpu_lease
+        block_id, generation = gpu_lease
+        if self._generation_of(block_id) != generation:
+            raise RuntimeError("prefix entry has a stale GPU lease")
+        return gpu_lease
+
     def _allocate_block(self) -> int:
         if not self.free_block_ids:
             self.evict_cached_blocks_until_free(1)
@@ -285,8 +322,8 @@ class PrefixBlockManager:
         block_id = self.free_block_ids.popleft()
         block = self.blocks[block_id]
         assert block.ref_count == 0
-        old_identity = block_id, block.generation
-        self._prefix_tree.discard_identity(old_identity)
+        old_gpu_lease = block_id, block.generation
+        self._prefix_tree.discard_gpu_lease(old_gpu_lease)
         block.generation += 1
         block.sequence_ref_count = 1
         return block_id
@@ -322,8 +359,8 @@ class PrefixBlockManager:
     def _release_if_unreferenced(self, block: CacheBlock) -> None:
         if block.ref_count:
             return
-        identity = block.block_id, block.generation
-        self._prefix_tree.discard_identity(identity)
+        gpu_lease = block.block_id, block.generation
+        self._prefix_tree.discard_gpu_lease(gpu_lease)
         self.free_block_ids.append(block.block_id)
 
     def try_allocate(self, seq: Sequence) -> tuple[bool, COWAction | None]:
@@ -333,23 +370,24 @@ class PrefixBlockManager:
             raise RuntimeError("Sequence already owns KV cache state")
         if seq.seq_id in self._pending_cows:
             raise RuntimeError("Sequence already has a pending COW transaction")
-        identities, matched_tokens = self._prefix_tree.match(
+        entry_ids, matched_tokens = self._prefix_tree.match(
             seq.prompt_token_ids,
             self.default_namespace,
             self._generation_of,
         )
+        gpu_leases = tuple(self._resolve_gpu_lease(entry_id) for entry_id in entry_ids)
         full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
-        direct_identities = identities[:full_blocks]
-        direct_blocks = [identity[0] for identity in direct_identities]
-        partial_identity = (
-            identities[full_blocks]
+        direct_leases = gpu_leases[:full_blocks]
+        direct_blocks = [gpu_lease[0] for gpu_lease in direct_leases]
+        partial_lease = (
+            gpu_leases[full_blocks]
             if partial_tokens
             else None
         )
         new_count = seq.num_blocks - full_blocks
         if new_count < 0:
             raise RuntimeError("matched prefix exceeds the request block count")
-        self.evict_cached_blocks_until_free(new_count, protected=set(identities))
+        self.evict_cached_blocks_until_free(new_count, protected=set(gpu_leases))
         if len(self.free_block_ids) < new_count:
             return False, None
 
@@ -360,9 +398,9 @@ class PrefixBlockManager:
             for block_id in direct_blocks:
                 self._retain(block_id, "sequence_ref_count")
                 acquired_cached.append(block_id)
-            if partial_identity is not None:
+            if partial_lease is not None:
                 self._retain(
-                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                    partial_lease[0], "pin_ref_count", partial_lease[1]
                 )
                 source_pinned = True
             for _ in range(new_count):
@@ -372,7 +410,7 @@ class PrefixBlockManager:
                 self._release(block_id, "sequence_ref_count")
             if source_pinned:
                 self._release(
-                    partial_identity[0], "pin_ref_count", partial_identity[1]
+                    partial_lease[0], "pin_ref_count", partial_lease[1]
                 )
             for block_id in reversed(acquired_cached):
                 self._release(block_id, "sequence_ref_count")
@@ -381,7 +419,7 @@ class PrefixBlockManager:
         cached_before = full_blocks * self.block_size
         seq.block_table.extend([*direct_blocks, *allocated])
         seq.num_cached_tokens = cached_before
-        if partial_identity is None:
+        if partial_lease is None:
             return True, None
 
         destination_block_id = seq.block_table[full_blocks]
@@ -390,10 +428,10 @@ class PrefixBlockManager:
             transaction_id=next(self._cow_ids),
             sequence_id=seq.seq_id,
             logical_block_index=full_blocks,
-            source_block_id=partial_identity[0],
+            source_block_id=partial_lease[0],
             destination_block_id=destination_block_id,
             valid_tokens=partial_tokens,
-            source_generation=partial_identity[1],
+            source_generation=partial_lease[1],
             destination_generation=destination.generation,
         )
         transaction = _COWTransaction(action, seq)
@@ -512,13 +550,14 @@ class PrefixBlockManager:
             raise ValueError("published prefix exceeds the computed Prompt frontier")
         if completed_tokens == 0:
             return
-        added = self._prefix_tree.publish(
+        added_entry_ids = self._prefix_tree.publish(
             seq.prompt_token_ids[:completed_tokens],
             seq.block_table,
             self.default_namespace,
             self._generation_of,
         )
-        for block_id, generation in added:
+        for entry_id in added_entry_ids:
+            block_id, generation = self._resolve_gpu_lease(entry_id)
             self._retain(block_id, "cache_ref_count", generation)
 
     def cached_prefix_tokens(
@@ -548,15 +587,15 @@ class PrefixBlockManager:
         self,
         free_blocks: int,
         *,
-        protected: set[BlockIdentity] | None = None,
+        protected: set[GpuLease] | None = None,
     ) -> int:
         target = min(max(free_blocks, 0), len(self.blocks))
         evicted = 0
         while len(self.free_block_ids) < target:
-            try:
-                block_id, generation = self._prefix_tree.evict_leaf(protected)
-            except RuntimeError:
+            gpu_lease = self._prefix_tree.evict_leaf(protected)
+            if gpu_lease is None:
                 break
+            block_id, generation = gpu_lease
             self._release(block_id, "cache_ref_count", generation)
             evicted += 1
         return evicted
