@@ -609,6 +609,18 @@ class PrefixBlockManager:
             raise RuntimeError("KV transfer action identity does not match")
         return "submitted" if transaction.submitted else "prepared"
 
+    def restore_waiters(
+        self,
+        action: KVTransferAction,
+    ) -> tuple[Hashable, ...]:
+        """Snapshot waiters of one still-valid H2D transaction."""
+
+        transaction = self._transfer_transaction(action)
+        if transaction.action.kind is not KVTransferKind.H2D:
+            raise ValueError("only an H2D transfer has restore waiters")
+        entry = self._validate_restore(action)
+        return tuple(entry.restore_waiters)
+
     def prepare_allocation_offload(
         self,
         seq: Sequence,
@@ -953,6 +965,31 @@ class PrefixBlockManager:
             and self._sequence_restore_entry(seq) is not None
         )
 
+    def sequence_materialization_cost(
+        self,
+        seq: Sequence,
+    ) -> tuple[int, int, bool] | None:
+        """Return H2D bytes, saved tokens, and compatible active-H2D state."""
+
+        pool = self.pinned_kv_pool
+        if seq.seq_id in self._restore_recompute:
+            return None
+        candidate = self._sequence_restore_entry(seq)
+        if pool is None or candidate is None:
+            return None
+        entry, matched_width = candidate
+        restore_bytes = (
+            pool.page_bytes * len(entry.block_tokens) + self.block_size - 1
+        ) // self.block_size
+        transaction = self._pending_transfers.get(entry.active_transfer_id)
+        active_h2d = bool(
+            transaction is not None
+            and transaction.action.kind is KVTransferKind.H2D
+            and transaction.action.entry_id == entry.entry_id
+            and transaction.action.entry_epoch == entry.entry_epoch
+        )
+        return restore_bytes, matched_width, active_h2d
+
     def cancel_sequence_restores(self, seq: Sequence) -> int:
         if self.pinned_kv_pool is None:
             return 0
@@ -1024,6 +1061,13 @@ class PrefixBlockManager:
     def _choose_prefix_recompute(self, seq: Sequence) -> None:
         self.cancel_sequence_restores(seq)
         self._restore_recompute.add(seq.seq_id)
+
+    def choose_sequence_recompute(self, seq: Sequence) -> bool:
+        """Make an explicit request-local CPU-prefix fallback decision."""
+
+        changed = seq.seq_id not in self._restore_recompute
+        self._choose_prefix_recompute(seq)
+        return changed
 
     def cancel_restore_waiter(
         self,
@@ -1313,11 +1357,11 @@ class PrefixBlockManager:
         except BaseException as stale_error:
             self._cleanup_stale_restore(transaction)
             raise RuntimeError("stale H2D completion was rejected") from stale_error
+        waiters = tuple(entry.restore_waiters)
         if not completion.succeeded:
             self._rollback_restore(transaction)
             return ()
 
-        waiters = tuple(entry.restore_waiters)
         try:
             block_id, generation = action.gpu_lease
             self._retain(block_id, "cache_ref_count", generation)

@@ -1,6 +1,6 @@
 import atexit
 from dataclasses import fields
-from time import perf_counter
+from time import perf_counter, perf_counter_ns
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.multiprocessing as mp
@@ -125,9 +125,35 @@ class LLMEngine:
 
         finished = []
         for batch_index, batch in enumerate(scheduler_output.batches):
+            observed_prefill_tokens = (
+                sum(
+                    plan.query_token_count
+                    for plan in batch.sequences
+                    if plan.write_kv
+                )
+                if tier_enabled and batch.is_prefill and batch.sample_targets
+                else 0
+            )
+            started_ns = None
             try:
+                if observed_prefill_tokens:
+                    started_ns = perf_counter_ns()
                 result = self.model_runner.call("run_batch", batch)
+                finished_ns = (
+                    perf_counter_ns()
+                    if started_ns is not None
+                    else None
+                )
                 finished.extend(self.scheduler.commit_batch(batch, result))
+                if started_ns is not None and finished_ns is not None:
+                    duration_us = max(
+                        1,
+                        (finished_ns - started_ns + 999) // 1_000,
+                    )
+                    self.scheduler.observe_prefill(
+                        observed_prefill_tokens,
+                        duration_us,
+                    )
             except BaseException:
                 for pending in reversed(scheduler_output.batches[batch_index:]):
                     if pending.batch_id in self.scheduler._inflight:
@@ -149,7 +175,10 @@ class LLMEngine:
     ) -> None:
         manager = self.scheduler.block_manager
         for index, action in enumerate(actions):
+            started_ns = None
             try:
+                if action.kind is KVTransferKind.H2D:
+                    started_ns = perf_counter_ns()
                 accepted = self.model_runner.call(
                     "enqueue_kv_transfer", action
                 )
@@ -169,6 +198,7 @@ class LLMEngine:
                     state = manager.pending_transfer_state(action)
                     if state == "submitted":
                         self._finalize_kv_transfer(completion)
+                        self._observe_h2d_transfer(action, completion, started_ns)
                     elif state == "prepared":
                         manager.abort_prepared_transfer(action)
                 except BaseException as cleanup_error:
@@ -187,9 +217,35 @@ class LLMEngine:
             try:
                 completion = self._wait_for_kv_transfer(action)
                 self._finalize_kv_transfer(completion)
+                self._observe_h2d_transfer(action, completion, started_ns)
             except BaseException:
                 self._abort_prepared_kv_transfers(actions[index + 1:])
                 raise
+
+    def _observe_h2d_transfer(
+        self,
+        action: KVTransferAction,
+        completion: KVTransferCompletion,
+        started_ns: int | None,
+    ) -> None:
+        if (
+            action.kind is not KVTransferKind.H2D
+            or not completion.succeeded
+            or started_ns is None
+        ):
+            return
+        pool = self.scheduler.block_manager.pinned_kv_pool
+        if pool is None:
+            raise RuntimeError("completed H2D transfer has no pinned KV pool")
+        duration_us = max(
+            1,
+            (perf_counter_ns() - started_ns + 999) // 1_000,
+        )
+        byte_count = (
+            pool.page_bytes * action.valid_tokens
+            + self.scheduler.block_manager.block_size - 1
+        ) // self.scheduler.block_manager.block_size
+        self.scheduler.observe_h2d(byte_count, duration_us)
 
     def _wait_for_kv_transfer(
         self,
@@ -237,7 +293,14 @@ class LLMEngine:
         if action.kind not in (KVTransferKind.D2H, KVTransferKind.H2D):
             raise RuntimeError("unknown KV transfer completion kind")
         manager = self.scheduler.block_manager
+        recoverable_waiters = ()
         try:
+            if (
+                action.kind is KVTransferKind.H2D
+                and not completion.succeeded
+                and completion.recoverable
+            ):
+                recoverable_waiters = manager.restore_waiters(action)
             completed = manager.complete_transfer(completion)
         except BaseException as completion_error:
             state = manager.pending_transfer_state(action)
@@ -268,6 +331,12 @@ class LLMEngine:
         if action.kind is KVTransferKind.D2H:
             manager.drop_offloaded_gpu(action)
         elif not completion.succeeded:
+            if completion.recoverable:
+                self.scheduler.handle_recoverable_restore_failure(
+                    action,
+                    recoverable_waiters,
+                )
+                return
             error = completion.error_class or "unclassified copy failure"
             raise RuntimeError(f"H2D transfer failed: {error}")
 

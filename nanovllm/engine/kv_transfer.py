@@ -34,3 +34,4 @@ class KVTransferCompletion:
     action: KVTransferAction
     succeeded: bool
     error_class: str | None = None
+    recoverable: bool = False

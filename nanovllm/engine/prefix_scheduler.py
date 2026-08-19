@@ -4,7 +4,14 @@ from itertools import count
 
 from nanovllm.engine.prefix_block_manager import PrefixBlockManager
 from nanovllm.engine.pinned_kv_pool import PinnedKVPool
-from nanovllm.engine.kv_transfer import KVTransferAction
+from nanovllm.engine.kv_transfer import KVTransferAction, KVTransferKind
+from nanovllm.engine.kv_materialization import (
+    KVMaterializationPolicy,
+    MaterializationDecision,
+    MaterializationKind,
+    MaterializationReason,
+    MaterializationSnapshot,
+)
 from nanovllm.engine.batch import (
     BatchPhase,
     RunnerOutput,
@@ -30,9 +37,21 @@ class PrefixScheduler(Scheduler):
         self,
         config,
         pinned_kv_pool: PinnedKVPool | None = None,
+        materialization_policy: KVMaterializationPolicy | None = None,
     ):
         super().__init__(config)
         self.block_manager.pinned_kv_pool = pinned_kv_pool
+        self.materialization_policy = (
+            materialization_policy or KVMaterializationPolicy()
+            if pinned_kv_pool is not None
+            else None
+        )
+        self.last_materialization_decisions: tuple[
+            tuple[int, MaterializationDecision], ...
+        ] = ()
+        self._pending_failure_decisions: list[
+            tuple[int, MaterializationDecision]
+        ] = []
         self.max_num_prefill_tokens = (
             getattr(config, "max_num_prefill_tokens", None)
             or config.max_num_batched_tokens
@@ -50,6 +69,77 @@ class PrefixScheduler(Scheduler):
         )
         self._single_slot_resume_turn = False
 
+    def observe_h2d(self, byte_count: int, duration_us: int) -> int | None:
+        if self.materialization_policy is None:
+            return None
+        return self.materialization_policy.observe_h2d(
+            byte_count,
+            duration_us,
+        )
+
+    def observe_prefill(
+        self,
+        token_count: int,
+        duration_us: int,
+    ) -> int | None:
+        if self.materialization_policy is None:
+            return None
+        return self.materialization_policy.observe_prefill(
+            token_count,
+            duration_us,
+        )
+
+    def handle_recoverable_restore_failure(
+        self,
+        action: KVTransferAction,
+        waiter_ids: tuple[object, ...],
+    ) -> tuple[tuple[int, MaterializationDecision], ...]:
+        if action.kind is not KVTransferKind.H2D:
+            raise ValueError("only an H2D restore can fall back to recompute")
+        policy = self.materialization_policy
+        pool = self.block_manager.pinned_kv_pool
+        if policy is None or pool is None:
+            raise RuntimeError("CPU KV failure fallback requires the tier policy")
+        sequences = {
+            seq.seq_id: seq for seq in (*self.waiting, *self.running)
+        }
+        decisions = []
+        for waiter_id in waiter_ids:
+            seq = sequences.get(waiter_id)
+            if seq is None:
+                continue
+            cost = self.block_manager.sequence_materialization_cost(seq)
+            restore_bytes, recompute_tokens = (
+                cost[:2]
+                if cost is not None
+                else (
+                    (
+                        pool.page_bytes * action.valid_tokens
+                        + self.block_size - 1
+                    ) // self.block_size,
+                    action.valid_tokens,
+                )
+            )
+            if not self.block_manager.choose_sequence_recompute(seq):
+                continue
+            restore_us, recompute_us = policy.estimate(
+                MaterializationSnapshot(restore_bytes, recompute_tokens)
+            )
+            decisions.append((
+                seq.seq_id,
+                MaterializationDecision(
+                    MaterializationKind.RECOMPUTE,
+                    MaterializationReason.TRANSFER_FAILURE,
+                    restore_us,
+                    recompute_us,
+                ),
+            ))
+        recorded = tuple(decisions)
+        if recorded:
+            self.last_materialization_decisions += recorded
+            self._pending_failure_decisions.extend(recorded)
+        return recorded
+
     def is_finished(self) -> bool:
         return (
             super().is_finished()
@@ -58,6 +148,10 @@ class PrefixScheduler(Scheduler):
         )
 
     def schedule(self) -> SchedulerOutput:
+        self.last_materialization_decisions = tuple(
+            self._pending_failure_decisions
+        )
+        self._pending_failure_decisions.clear()
         if self._inflight:
             raise RuntimeError("the previous Prefix batch has not been finalized")
 
@@ -305,6 +399,10 @@ class PrefixScheduler(Scheduler):
         joined_action = None
         blocked: list[Sequence] = []
         joined: list[Sequence] = []
+        decisions: list[tuple[int, MaterializationDecision]] = []
+        policy = self.materialization_policy
+        if policy is None:
+            raise RuntimeError("CPU KV restore requires a materialization policy")
         pending_at_start = self.block_manager.has_pending_transfers()
         primary = tuple(
             seq
@@ -326,10 +424,46 @@ class PrefixScheduler(Scheduler):
                     and not pending_at_start
                 ):
                     continue
+                cost = self.block_manager.sequence_materialization_cost(seq)
+                if cost is None:
+                    continue
+                restore_bytes, recompute_tokens, active_h2d = cost
+                if seq.seq_id not in primary_ids and not active_h2d:
+                    continue
+                preferred = None
+                if not active_h2d:
+                    preferred = policy.choose(
+                        MaterializationSnapshot(
+                            restore_bytes,
+                            recompute_tokens,
+                        )
+                    )
+                    if preferred.kind is MaterializationKind.RECOMPUTE:
+                        decisions.append((seq.seq_id, preferred))
+                        self.block_manager.choose_sequence_recompute(seq)
+                        continue
                 requested, is_leader = (
                     self.block_manager.request_sequence_restore(seq)
                 )
                 if requested is not None:
+                    if is_leader:
+                        decision = preferred
+                        if (
+                            decision is None
+                            or decision.kind is not MaterializationKind.RESTORE
+                        ):
+                            raise RuntimeError(
+                                "restore leader has no RESTORE decision"
+                            )
+                    else:
+                        decision = policy.choose(
+                            MaterializationSnapshot(
+                                restore_bytes,
+                                recompute_tokens,
+                                join_admissible=True,
+                            )
+                        )
+                    decisions.append((seq.seq_id, decision))
                     if joined_action is not None and requested != joined_action:
                         raise RuntimeError(
                             "one schedule cannot prepare multiple KV restores"
@@ -342,12 +476,36 @@ class PrefixScheduler(Scheduler):
                             )
                         action = requested
                     joined.append(seq)
-                elif self.block_manager.sequence_needs_restore(seq):
+                    continue
+                still_needs_restore = (
+                    self.block_manager.sequence_needs_restore(seq)
+                )
+                decision = policy.choose(
+                    MaterializationSnapshot(
+                        restore_bytes,
+                        recompute_tokens,
+                        restore_admissible=False,
+                        capacity_wait=(
+                            still_needs_restore
+                            and self.block_manager.has_pending_transfers()
+                        ),
+                    )
+                )
+                decisions.append((seq.seq_id, decision))
+                if decision.kind is MaterializationKind.RECOMPUTE:
+                    self.block_manager.choose_sequence_recompute(seq)
+                elif decision.kind is MaterializationKind.WAIT_CAPACITY:
                     blocked.append(seq)
+                else:
+                    raise RuntimeError(
+                        "inadmissible restore received an invalid decision"
+                    )
         except BaseException:
             for seq in reversed(joined):
                 self.block_manager.cancel_sequence_restores(seq)
             raise
+        if decisions:
+            self.last_materialization_decisions += tuple(decisions)
         return action, tuple(blocked)
 
     def _schedule_decode(
