@@ -554,45 +554,19 @@ class PrefixBlockManager:
         if self.pinned_kv_pool is not None:
             self._tier_stats.record_decision(decision)
 
-    def record_h2d_observation(
+    def record_policy_observation(
         self,
-        byte_count: int,
+        kind: str,
+        amount: int,
         duration_us: int,
-        estimate_per_second: int,
+        estimate: int,
     ) -> None:
         if self.pinned_kv_pool is not None:
             self._tier_stats.record_observation(
-                False,
-                byte_count,
+                kind,
+                amount,
                 duration_us,
-                estimate_per_second,
-            )
-
-    def record_prefill_observation(
-        self,
-        token_count: int,
-        duration_us: int,
-        estimate_per_second: int,
-    ) -> None:
-        if self.pinned_kv_pool is not None:
-            self._tier_stats.record_observation(
-                True,
-                token_count,
-                duration_us,
-                estimate_per_second,
-            )
-
-    def record_readonly_observation(
-        self,
-        context_tokens: int,
-        duration_us: int,
-        estimate_us: int,
-    ) -> None:
-        if self.pinned_kv_pool is not None:
-            self._tier_stats.record_readonly_observation(
-                context_tokens,
-                duration_us,
-                estimate_us,
+                estimate,
             )
 
     def _transfer_payload_bytes(self, action: KVTransferAction) -> int:
@@ -1454,7 +1428,7 @@ class PrefixBlockManager:
         try:
             entry = self._validate_offload(action)
         except BaseException as stale_error:
-            self._cleanup_stale_offload(transaction)
+            self._cleanup_stale_transfer(transaction)
             self._record_transfer_terminal(
                 transaction,
                 "stale",
@@ -1564,17 +1538,26 @@ class PrefixBlockManager:
             return self._validate_restore(action)
         raise RuntimeError("unknown KV transfer kind")
 
-    def _validate_offload(self, action: KVTransferAction) -> _PrefixEntry:
-        pool = self._require_pinned_pool()
+    def _validate_transfer_entry(
+        self,
+        action: KVTransferAction,
+        gpu_lease: GpuLease | None,
+        cpu_lease: HostLease | None,
+    ) -> _PrefixEntry:
         entry = self._prefix_tree.entry(action.entry_id)
         if (
             entry.entry_epoch != action.entry_epoch
-            or entry.gpu_lease != action.gpu_lease
-            or entry.cpu_lease is not None
+            or entry.gpu_lease != gpu_lease
+            or entry.cpu_lease != cpu_lease
             or entry.active_transfer_id != action.transfer_id
             or len(entry.block_tokens) != action.valid_tokens
         ):
-            raise RuntimeError("D2H entry identity changed")
+            raise RuntimeError(f"{action.kind.name} entry identity changed")
+        return entry
+
+    def _validate_offload(self, action: KVTransferAction) -> _PrefixEntry:
+        pool = self._require_pinned_pool()
+        entry = self._validate_transfer_entry(action, action.gpu_lease, None)
         block_id, generation = action.gpu_lease
         block = self.blocks[block_id]
         if block.generation != generation or block.transfer_pin_count <= 0:
@@ -1596,29 +1579,6 @@ class PrefixBlockManager:
         entry.active_transfer_id = None
         del self._pending_transfers[action.transfer_id]
 
-    def _cleanup_stale_offload(
-        self,
-        transaction: _TransferTransaction,
-    ) -> None:
-        """Release only resources still owned by a completed stale action."""
-
-        action = transaction.action
-        pool = self._require_pinned_pool()
-        try:
-            if pool.refs(action.cpu_lease) == (0, 1):
-                pool.rollback_reservation(action.cpu_lease)
-        except (IndexError, RuntimeError):
-            pass
-        block_id, generation = action.gpu_lease
-        if 0 <= block_id < len(self.blocks):
-            block = self.blocks[block_id]
-            if block.generation == generation and block.transfer_pin_count > 0:
-                self._release(block_id, "transfer_pin_count", generation)
-        entry = self._prefix_tree._entries_by_id.get(action.entry_id)
-        if entry is not None and entry.active_transfer_id == action.transfer_id:
-            entry.active_transfer_id = None
-        del self._pending_transfers[action.transfer_id]
-
     def _complete_restore(
         self,
         transaction: _TransferTransaction,
@@ -1628,7 +1588,7 @@ class PrefixBlockManager:
         try:
             entry = self._validate_restore(action)
         except BaseException as stale_error:
-            self._cleanup_stale_restore(transaction)
+            self._cleanup_stale_transfer(transaction)
             self._record_transfer_terminal(
                 transaction,
                 "stale",
@@ -1700,15 +1660,7 @@ class PrefixBlockManager:
 
     def _validate_restore(self, action: KVTransferAction) -> _PrefixEntry:
         pool = self._require_pinned_pool()
-        entry = self._prefix_tree.entry(action.entry_id)
-        if (
-            entry.entry_epoch != action.entry_epoch
-            or entry.gpu_lease is not None
-            or entry.cpu_lease != action.cpu_lease
-            or entry.active_transfer_id != action.transfer_id
-            or len(entry.block_tokens) != action.valid_tokens
-        ):
-            raise RuntimeError("H2D entry identity changed")
+        entry = self._validate_transfer_entry(action, None, action.cpu_lease)
         if pool.refs(action.cpu_lease) != (1, 1):
             raise RuntimeError("H2D CPU lease or transfer pin is stale")
         block_id, generation = action.gpu_lease
@@ -1739,15 +1691,23 @@ class PrefixBlockManager:
         self._clear_restore_waiters(entry)
         del self._pending_transfers[action.transfer_id]
 
-    def _cleanup_stale_restore(
+    def _cleanup_stale_transfer(
         self,
         transaction: _TransferTransaction,
     ) -> None:
+        """Release only resources still owned by a completed stale action."""
+
         action = transaction.action
         pool = self._require_pinned_pool()
+        expected_refs = (
+            (0, 1) if action.kind is KVTransferKind.D2H else (1, 1)
+        )
         try:
-            if pool.refs(action.cpu_lease) == (1, 1):
-                pool.unpin_after_transfer(action.cpu_lease)
+            if pool.refs(action.cpu_lease) == expected_refs:
+                if action.kind is KVTransferKind.D2H:
+                    pool.rollback_reservation(action.cpu_lease)
+                else:
+                    pool.unpin_after_transfer(action.cpu_lease)
         except (IndexError, RuntimeError):
             pass
         block_id, generation = action.gpu_lease
@@ -1758,7 +1718,8 @@ class PrefixBlockManager:
         entry = self._prefix_tree._entries_by_id.get(action.entry_id)
         if entry is not None and entry.active_transfer_id == action.transfer_id:
             entry.active_transfer_id = None
-            self._clear_restore_waiters(entry)
+            if action.kind is KVTransferKind.H2D:
+                self._clear_restore_waiters(entry)
         del self._pending_transfers[action.transfer_id]
 
     def _require_pinned_pool(self) -> PinnedKVPool:

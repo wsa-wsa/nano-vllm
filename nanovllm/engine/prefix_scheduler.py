@@ -69,54 +69,37 @@ class PrefixScheduler(Scheduler):
         )
         self._single_slot_resume_turn = False
 
-    def observe_h2d(self, byte_count: int, duration_us: int) -> int | None:
-        if self.materialization_policy is None:
+    def observe_policy(
+        self,
+        kind: str,
+        amount: int,
+        duration_us: int,
+    ) -> int | None:
+        policy = self.materialization_policy
+        if policy is None:
             return None
-        estimate = self.materialization_policy.observe_h2d(
-            byte_count,
-            duration_us,
+        observe = getattr(policy, f"observe_{kind}")
+        estimate = (
+            observe(duration_us)
+            if kind == "readonly_query"
+            else observe(amount, duration_us)
         )
-        self.block_manager.record_h2d_observation(
-            byte_count,
+        self.block_manager.record_policy_observation(
+            kind,
+            amount,
             duration_us,
             estimate,
         )
         return estimate
 
-    def observe_prefill(
-        self,
-        token_count: int,
-        duration_us: int,
-    ) -> int | None:
-        if self.materialization_policy is None:
-            return None
-        estimate = self.materialization_policy.observe_prefill(
-            token_count,
-            duration_us,
-        )
-        self.block_manager.record_prefill_observation(
-            token_count,
-            duration_us,
-            estimate,
-        )
-        return estimate
+    def observe_h2d(self, amount: int, duration_us: int) -> int | None:
+        return self.observe_policy("h2d", amount, duration_us)
 
-    def observe_readonly_query(
-        self,
-        context_tokens: int,
-        duration_us: int,
-    ) -> int | None:
-        if self.materialization_policy is None:
-            return None
-        estimate = self.materialization_policy.observe_readonly_query(
-            duration_us,
-        )
-        self.block_manager.record_readonly_observation(
-            context_tokens,
-            duration_us,
-            estimate,
-        )
-        return estimate
+    def observe_prefill(self, amount: int, duration_us: int) -> int | None:
+        return self.observe_policy("prefill", amount, duration_us)
+
+    def observe_readonly_query(self, amount: int, duration_us: int) -> int | None:
+        return self.observe_policy("readonly_query", amount, duration_us)
 
     def handle_recoverable_restore_failure(
         self,

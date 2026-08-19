@@ -84,31 +84,25 @@ class TierCacheStats:
 
     def record_observation(
         self,
-        prefill: bool,
+        kind: str,
         amount: int,
         duration_us: int,
         estimate: int,
     ) -> None:
         if amount <= 0 or duration_us <= 0 or estimate <= 0:
             raise ValueError("tier observations must be positive")
-        stats = self.prefill_observation if prefill else self.h2d_observation
+        if kind == "readonly_query":
+            stats = self.readonly_observation
+        elif kind == "prefill":
+            stats = self.prefill_observation
+        elif kind == "h2d":
+            stats = self.h2d_observation
+        else:
+            raise ValueError(f"unknown tier observation kind: {kind}")
         stats[0] += 1
         stats[1] += amount
         stats[2] += duration_us
         stats[3] = estimate
-
-    def record_readonly_observation(
-        self,
-        context_tokens: int,
-        duration_us: int,
-        estimate_us: int,
-    ) -> None:
-        if context_tokens <= 0 or duration_us <= 0 or estimate_us <= 0:
-            raise ValueError("tier observations must be positive")
-        self.readonly_observation[0] += 1
-        self.readonly_observation[1] += context_tokens
-        self.readonly_observation[2] += duration_us
-        self.readonly_observation[3] = estimate_us
 
     def snapshot(self, **gauges) -> dict[str, object]:
         return {
