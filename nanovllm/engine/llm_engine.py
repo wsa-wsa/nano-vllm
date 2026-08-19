@@ -107,7 +107,7 @@ class LLMEngine:
                     for batch in reversed(scheduler_output.batches):
                         self.scheduler.rollback_batch(batch)
                     raise RuntimeError(
-                        "KV offloads must be scheduled without model batches"
+                        "KV transfers must be scheduled without model batches"
                     )
                 self._run_kv_transfers(scheduler_output.transfer_actions)
                 continue
@@ -234,8 +234,8 @@ class LLMEngine:
         completion: KVTransferCompletion,
     ) -> None:
         action = completion.action
-        if action.kind is not KVTransferKind.D2H:
-            raise RuntimeError("the pressure path only accepts D2H completions")
+        if action.kind not in (KVTransferKind.D2H, KVTransferKind.H2D):
+            raise RuntimeError("unknown KV transfer completion kind")
         manager = self.scheduler.block_manager
         try:
             completed = manager.complete_transfer(completion)
@@ -262,10 +262,14 @@ class LLMEngine:
                 if manager.pending_transfer_state(action) is not None:
                     raise cleanup_error from completion_error
             raise completion_error
-        if not completed:
+        if action.kind is KVTransferKind.D2H and completed is not True:
             error = completion.error_class or "unclassified copy failure"
             raise RuntimeError(f"D2H transfer failed: {error}")
-        manager.drop_offloaded_gpu(action)
+        if action.kind is KVTransferKind.D2H:
+            manager.drop_offloaded_gpu(action)
+        elif not completion.succeeded:
+            error = completion.error_class or "unclassified copy failure"
+            raise RuntimeError(f"H2D transfer failed: {error}")
 
     def _abort_prepared_kv_transfers(
         self,

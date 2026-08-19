@@ -4,6 +4,7 @@ from itertools import count
 
 from nanovllm.engine.prefix_block_manager import PrefixBlockManager
 from nanovllm.engine.pinned_kv_pool import PinnedKVPool
+from nanovllm.engine.kv_transfer import KVTransferAction
 from nanovllm.engine.batch import (
     BatchPhase,
     RunnerOutput,
@@ -70,14 +71,24 @@ class PrefixScheduler(Scheduler):
             raise
 
     def _build_schedule(self) -> SchedulerOutput:
-        if (
-            self.block_manager.pinned_kv_pool is not None
-            and self.block_manager.has_pending_transfers()
-        ):
-            return SchedulerOutput(())
-        batches: list[SchedulerBatch] = []
-        blocked_allocations: list[Sequence] = []
+        tier_enabled = self.block_manager.pinned_kv_pool is not None
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
+        restore_blocked: tuple[Sequence, ...] = ()
+        if tier_enabled:
+            restore_action, restore_blocked = self._prepare_waiting_restore(
+                fresh_only=has_fresh
+            )
+            if restore_action is not None:
+                return SchedulerOutput((), (restore_action,))
+            if self.block_manager.has_pending_transfers():
+                return SchedulerOutput(())
+        batches: list[SchedulerBatch] = []
+        blocked_allocations = list(restore_blocked)
+        restore_blocked_ids = (
+            {seq.seq_id for seq in restore_blocked}
+            if tier_enabled
+            else None
+        )
         if has_fresh:
             fresh_budget = min(
                 self.max_num_batched_tokens, self.max_num_prefill_tokens
@@ -88,6 +99,7 @@ class PrefixScheduler(Scheduler):
                     fresh_budget,
                     self.max_num_seqs,
                     blocked_allocations,
+                    restore_blocked_ids,
                 )
                 if fresh is not None or not self.running:
                     break
@@ -132,6 +144,7 @@ class PrefixScheduler(Scheduler):
                 resume_token_budget,
                 resume_seq_budget,
                 blocked_allocations,
+                restore_blocked_ids,
             )
             if resume is not None:
                 batches.append(resume)
@@ -169,6 +182,7 @@ class PrefixScheduler(Scheduler):
         token_budget: int,
         sequence_budget: int,
         blocked_allocations: list[Sequence] | None = None,
+        restore_blocked_ids: set[int] | None = None,
     ) -> SchedulerBatch | None:
         if not self.waiting or token_budget <= 0 or sequence_budget <= 0:
             return None
@@ -178,6 +192,11 @@ class PrefixScheduler(Scheduler):
         query_tokens = 0
         try:
             for seq in self._coalesced_waiting_candidates(phase, sequence_budget):
+                if (
+                    restore_blocked_ids is not None
+                    and seq.seq_id in restore_blocked_ids
+                ):
+                    continue
                 if len(plans) >= sequence_budget:
                     break
                 remaining = token_budget - query_tokens
@@ -256,6 +275,60 @@ class PrefixScheduler(Scheduler):
         except BaseException:
             self._rollback_sequences(phase, provisional)
             raise
+
+    def _prepare_waiting_restore(
+        self,
+        *,
+        fresh_only: bool,
+    ) -> tuple[KVTransferAction | None, tuple[Sequence, ...]]:
+        action = None
+        joined_action = None
+        blocked: list[Sequence] = []
+        joined: list[Sequence] = []
+        pending_at_start = self.block_manager.has_pending_transfers()
+        primary = tuple(
+            seq
+            for seq in self.waiting
+            if not seq.block_table
+            and (not fresh_only or seq.num_completion_tokens == 0)
+        )
+        primary_ids = {seq.seq_id for seq in primary}
+        secondary = tuple(
+            seq
+            for seq in self.waiting
+            if not seq.block_table and seq.seq_id not in primary_ids
+        )
+        try:
+            for seq in primary + secondary:
+                if (
+                    seq.seq_id not in primary_ids
+                    and joined_action is None
+                    and not pending_at_start
+                ):
+                    continue
+                requested, is_leader = (
+                    self.block_manager.request_sequence_restore(seq)
+                )
+                if requested is not None:
+                    if joined_action is not None and requested != joined_action:
+                        raise RuntimeError(
+                            "one schedule cannot prepare multiple KV restores"
+                        )
+                    joined_action = requested
+                    if is_leader:
+                        if action is not None:
+                            raise RuntimeError(
+                                "one schedule cannot lead multiple KV restores"
+                            )
+                        action = requested
+                    joined.append(seq)
+                elif self.block_manager.sequence_needs_restore(seq):
+                    blocked.append(seq)
+        except BaseException:
+            for seq in reversed(joined):
+                self.block_manager.cancel_sequence_restores(seq)
+            raise
+        return action, tuple(blocked)
 
     def _schedule_decode(
         self,

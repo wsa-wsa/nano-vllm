@@ -456,6 +456,8 @@ class PrefixBlockManager:
         self._pending_cows: dict[int, _COWTransaction] = {}
         self._transfer_ids = count(1)
         self._pending_transfers: dict[int, _TransferTransaction] = {}
+        self._restore_recompute: set[Hashable] = set()
+        self._restore_claim_entries: dict[Hashable, set[PrefixEntryId]] = {}
 
     def _generation_of(self, block_id: int) -> int:
         return self.blocks[block_id].generation
@@ -730,7 +732,7 @@ class PrefixBlockManager:
                 or transaction.action.entry_epoch != entry.entry_epoch
             ):
                 return None, False
-            entry.restore_waiters.setdefault(waiter_id, None)
+            self._add_restore_waiter(entry, waiter_id)
             return transaction.action, False
         if entry.cpu_lease is None:
             return None, False
@@ -753,13 +755,14 @@ class PrefixBlockManager:
         )
         try:
             entry.active_transfer_id = action.transfer_id
-            entry.restore_waiters[waiter_id] = None
+            self._add_restore_waiter(entry, waiter_id)
             self._pending_transfers[action.transfer_id] = _TransferTransaction(
                 action
             )
         except BaseException:
             self._pending_transfers.pop(action.transfer_id, None)
-            entry.restore_waiters.pop(waiter_id, None)
+            if waiter_id in entry.restore_waiters:
+                self._remove_restore_waiter(entry, waiter_id)
             if entry.active_transfer_id == action.transfer_id:
                 entry.active_transfer_id = None
             self._release(
@@ -769,6 +772,120 @@ class PrefixBlockManager:
             raise
         return action, True
 
+    def request_sequence_restore(
+        self,
+        seq: Sequence,
+    ) -> tuple[KVTransferAction | None, bool]:
+        """Restore the first CPU-resident page beyond a Sequence's GPU frontier."""
+
+        if self.pinned_kv_pool is None:
+            return None, False
+        if seq.seq_id in self._restore_recompute:
+            return None, False
+        candidate = self._sequence_restore_entry(seq)
+        if candidate is None:
+            return None, False
+        entry, matched_width = candidate
+        if entry.active_transfer_id is not None:
+            if (
+                matched_width < self.block_size
+                and not self._admit_partial_restore(
+                    seq,
+                    source_reserved=True,
+                )
+            ):
+                self._choose_prefix_recompute(seq)
+                return None, False
+            return self.request_restore(entry.entry_id, seq.seq_id)
+        if self.has_pending_transfers():
+            return None, False
+        if (
+            matched_width < self.block_size
+            and not self._admit_partial_restore(seq)
+        ):
+            self._choose_prefix_recompute(seq)
+            return None, False
+        return self.request_restore(entry.entry_id, seq.seq_id)
+
+    def sequence_needs_restore(self, seq: Sequence) -> bool:
+        return (
+            self.pinned_kv_pool is not None
+            and seq.seq_id not in self._restore_recompute
+            and self._sequence_restore_entry(seq) is not None
+        )
+
+    def cancel_sequence_restores(self, seq: Sequence) -> int:
+        if self.pinned_kv_pool is None:
+            return 0
+        cancelled = 0
+        for entry_id in tuple(
+            self._restore_claim_entries.get(seq.seq_id, ())
+        ):
+            if self.cancel_restore_waiter(entry_id, seq.seq_id):
+                cancelled += 1
+        return cancelled
+
+    def _sequence_restore_entry(
+        self,
+        seq: Sequence,
+    ) -> tuple[_PrefixEntry, int] | None:
+        entry_ids, logical_tokens = self._prefix_tree.match_entries(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            touch=False,
+        )
+        remaining = logical_tokens
+        for entry_id in entry_ids:
+            entry = self._prefix_tree.entry(entry_id)
+            width = min(len(entry.block_tokens), remaining)
+            if width <= 0:
+                break
+            remaining -= width
+            gpu_lease = entry.gpu_lease
+            if gpu_lease is not None:
+                block_id, generation = gpu_lease
+                if self._generation_of(block_id) == generation:
+                    continue
+                return None
+            return (entry, width) if entry.cpu_lease is not None else None
+        return None
+
+    def _admit_partial_restore(
+        self,
+        seq: Sequence,
+        *,
+        source_reserved: bool = False,
+    ) -> bool:
+        entry_ids, matched_tokens = self._match_gpu_prefix(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            touch=False,
+        )
+        full_blocks, partial_tokens = divmod(
+            matched_tokens, self.block_size
+        )
+        if partial_tokens:
+            raise RuntimeError(
+                "a CPU restore cannot follow a partial GPU prefix"
+            )
+        required_free = (
+            seq.num_blocks
+            - full_blocks
+            + (0 if source_reserved else 1)
+        )
+        protected = {
+            self._resolve_gpu_lease(entry_id) for entry_id in entry_ids
+        }
+        self.evict_cached_blocks_until_free(
+            required_free,
+            protected=protected,
+        )
+        return len(self.free_block_ids) >= required_free
+
+    def _choose_prefix_recompute(self, seq: Sequence) -> None:
+        self.cancel_sequence_restores(seq)
+        self._restore_recompute.add(seq.seq_id)
+
     def cancel_restore_waiter(
         self,
         entry_id: PrefixEntryId,
@@ -777,7 +894,7 @@ class PrefixBlockManager:
         entry = self._prefix_tree.entry(entry_id)
         if waiter_id not in entry.restore_waiters:
             return False
-        del entry.restore_waiters[waiter_id]
+        self._remove_restore_waiter(entry, waiter_id)
         transfer_id = entry.active_transfer_id
         if transfer_id is None or entry.restore_waiters:
             return True
@@ -789,6 +906,48 @@ class PrefixBlockManager:
         ):
             self._rollback_restore(transaction)
         return True
+
+    def _add_restore_waiter(
+        self,
+        entry: _PrefixEntry,
+        waiter_id: Hashable,
+    ) -> None:
+        if waiter_id in entry.restore_waiters:
+            claims = self._restore_claim_entries.get(waiter_id)
+            if claims is None or entry.entry_id not in claims:
+                raise RuntimeError("restore waiter index is inconsistent")
+            return
+        try:
+            entry.restore_waiters[waiter_id] = None
+            claims = self._restore_claim_entries.setdefault(
+                waiter_id, set()
+            )
+            claims.add(entry.entry_id)
+        except BaseException:
+            entry.restore_waiters.pop(waiter_id, None)
+            claims = self._restore_claim_entries.get(waiter_id)
+            if claims is not None:
+                claims.discard(entry.entry_id)
+                if not claims:
+                    self._restore_claim_entries.pop(waiter_id, None)
+            raise
+
+    def _remove_restore_waiter(
+        self,
+        entry: _PrefixEntry,
+        waiter_id: Hashable,
+    ) -> None:
+        claims = self._restore_claim_entries.get(waiter_id)
+        if claims is None or entry.entry_id not in claims:
+            raise RuntimeError("restore waiter index is inconsistent")
+        del entry.restore_waiters[waiter_id]
+        claims.remove(entry.entry_id)
+        if not claims:
+            del self._restore_claim_entries[waiter_id]
+
+    def _clear_restore_waiters(self, entry: _PrefixEntry) -> None:
+        for waiter_id in tuple(entry.restore_waiters):
+            self._remove_restore_waiter(entry, waiter_id)
 
     def _reserve_hidden_gpu_lease(self) -> GpuLease | None:
         self.evict_cached_blocks_until_free(1)
@@ -1030,7 +1189,6 @@ class PrefixBlockManager:
             self._rollback_restore_commit(transaction, entry)
             raise
         entry.active_transfer_id = None
-        entry.restore_waiters.clear()
         del self._pending_transfers[action.transfer_id]
         return waiters
 
@@ -1069,7 +1227,7 @@ class PrefixBlockManager:
         elif refs != (1, 0):
             raise RuntimeError("failed H2D commit left invalid host references")
         entry.active_transfer_id = None
-        entry.restore_waiters.clear()
+        self._clear_restore_waiters(entry)
         del self._pending_transfers[action.transfer_id]
 
     def _validate_restore(self, action: KVTransferAction) -> _PrefixEntry:
@@ -1110,7 +1268,7 @@ class PrefixBlockManager:
             action.gpu_lease[1],
         )
         entry.active_transfer_id = None
-        entry.restore_waiters.clear()
+        self._clear_restore_waiters(entry)
         del self._pending_transfers[action.transfer_id]
 
     def _cleanup_stale_restore(
@@ -1132,7 +1290,7 @@ class PrefixBlockManager:
         entry = self._prefix_tree._entries_by_id.get(action.entry_id)
         if entry is not None and entry.active_transfer_id == action.transfer_id:
             entry.active_transfer_id = None
-            entry.restore_waiters.clear()
+            self._clear_restore_waiters(entry)
         del self._pending_transfers[action.transfer_id]
 
     def _require_pinned_pool(self) -> PinnedKVPool:
@@ -1248,6 +1406,14 @@ class PrefixBlockManager:
             self.default_namespace,
             touch=True,
         )
+        if seq.seq_id in self._restore_recompute:
+            full_blocks, partial_tokens = divmod(
+                matched_tokens,
+                self.block_size,
+            )
+            if partial_tokens:
+                entry_ids = entry_ids[:full_blocks]
+                matched_tokens = full_blocks * self.block_size
         gpu_leases = tuple(self._resolve_gpu_lease(entry_id) for entry_id in entry_ids)
         full_blocks, partial_tokens = divmod(matched_tokens, self.block_size)
         direct_leases = gpu_leases[:full_blocks]
@@ -1293,6 +1459,8 @@ class PrefixBlockManager:
         seq.block_table.extend([*direct_blocks, *allocated])
         seq.num_cached_tokens = cached_before
         if partial_lease is None:
+            if self.pinned_kv_pool is not None:
+                self._consume_sequence_restore_claims(seq)
             return True, None
 
         destination_block_id = seq.block_table[full_blocks]
@@ -1309,7 +1477,12 @@ class PrefixBlockManager:
         )
         transaction = _COWTransaction(action, seq)
         self._pending_cows[seq.seq_id] = transaction
+        if self.pinned_kv_pool is not None:
+            self._consume_sequence_restore_claims(seq)
         return True, action
+
+    def _consume_sequence_restore_claims(self, seq: Sequence) -> None:
+        self.cancel_sequence_restores(seq)
 
     def pending_cow(self, seq: Sequence) -> COWAction | None:
         transaction = self._pending_cows.get(seq.seq_id)
@@ -1380,12 +1553,16 @@ class PrefixBlockManager:
         del self._pending_cows[action.sequence_id]
 
     def deallocate(self, seq: Sequence) -> None:
+        if self.pinned_kv_pool is not None:
+            self.cancel_sequence_restores(seq)
         action = self.pending_cow(seq)
         if action is not None:
             self.rollback_cow(action)
-            return
-        self._release_sequence_blocks(seq)
-        seq.num_cached_tokens = 0
+        else:
+            self._release_sequence_blocks(seq)
+            seq.num_cached_tokens = 0
+        if seq.is_finished:
+            self._restore_recompute.discard(seq.seq_id)
 
     def _release_sequence_blocks(self, seq: Sequence) -> None:
         required = Counter(seq.block_table)
@@ -1461,6 +1638,7 @@ class PrefixBlockManager:
                         "cannot clear a pinned KV lease with transfer references"
                     )
         removed_count, removed_gpu, removed_cpu = self._prefix_tree.clear()
+        self._restore_claim_entries.clear()
         for block_id, generation in removed_gpu:
             self._release(block_id, "cache_ref_count", generation)
         if removed_cpu:
