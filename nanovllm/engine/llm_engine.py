@@ -9,6 +9,7 @@ from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.prefix_scheduler import PrefixScheduler
 from nanovllm.engine.model_runner import ModelRunner
 
 
@@ -18,6 +19,7 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self.config = config
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -31,7 +33,8 @@ class LLMEngine:
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
-        self.scheduler = Scheduler(config)
+        scheduler_cls = PrefixScheduler if config.enable_prefix_cache else Scheduler
+        self.scheduler = scheduler_cls(config)
         atexit.register(self.exit)
 
     def exit(self):
@@ -47,11 +50,35 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        if self.config.enable_prefix_cache:
+            return self._prefix_step()
         seqs, is_prefill = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        return outputs, num_tokens
+
+    def _prefix_step(self):
+        scheduler_output = self.scheduler.schedule()
+        finished = []
+        for batch_index, batch in enumerate(scheduler_output.batches):
+            try:
+                result = self.model_runner.call("run_batch", batch)
+                finished.extend(self.scheduler.commit_batch(batch, result))
+            except BaseException:
+                for pending in reversed(scheduler_output.batches[batch_index:]):
+                    if pending.batch_id in self.scheduler._inflight:
+                        self.scheduler.rollback_batch(pending)
+                raise
+        if scheduler_output.num_prefill_query_tokens:
+            num_tokens = scheduler_output.num_prefill_query_tokens
+        else:
+            num_tokens = -scheduler_output.num_sequences
+        outputs = [
+            (seq.seq_id, seq.completion_token_ids)
+            for seq in finished
+        ]
         return outputs, num_tokens
 
     def is_finished(self):
