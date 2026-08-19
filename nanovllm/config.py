@@ -20,11 +20,35 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    cpu_kv_cache_bytes: int = 0
+    cpu_kv_cache_max_inflight_transfers: int = 2
+    cpu_kv_cache_max_inflight_bytes: int | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        if self.cpu_kv_cache_bytes < 0:
+            raise ValueError("cpu_kv_cache_bytes must be non-negative")
+        if self.cpu_kv_cache_max_inflight_transfers <= 0:
+            raise ValueError(
+                "cpu_kv_cache_max_inflight_transfers must be positive"
+            )
+        if (
+            self.cpu_kv_cache_max_inflight_bytes is not None
+            and self.cpu_kv_cache_max_inflight_bytes <= 0
+        ):
+            raise ValueError(
+                "cpu_kv_cache_max_inflight_bytes must be positive"
+            )
+        if self.cpu_kv_cache_bytes and not self.enable_prefix_cache:
+            raise ValueError(
+                "cpu_kv_cache_bytes requires enable_prefix_cache=True"
+            )
+        if self.cpu_kv_cache_bytes and self.tensor_parallel_size != 1:
+            raise NotImplementedError(
+                "the CPU KV tier currently supports tensor_parallel_size=1 only"
+            )
         if self.enable_prefix_cache and self.tensor_parallel_size > 1:
             raise NotImplementedError(
                 "the Prefix KV path currently supports tensor_parallel_size=1 only; "

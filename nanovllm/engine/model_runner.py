@@ -1,4 +1,5 @@
 import pickle
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
@@ -15,11 +16,28 @@ from nanovllm.engine.batch import (
     ScheduledSequence,
     SchedulerBatch,
 )
+from nanovllm.engine.kv_transfer import (
+    KVTransferAction,
+    KVTransferCompletion,
+    KVTransferKind,
+)
+from nanovllm.engine.pinned_kv_pool import PinnedKVPool
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+
+
+@dataclass(slots=True)
+class _PendingKVTransfer:
+    action: KVTransferAction
+    ready_event: torch.cuda.Event
+    completion_event: torch.cuda.Event
+
+
+class KVTransferQuiescenceError(RuntimeError):
+    """The runtime could not prove that an accepted DMA stopped using its pages."""
 
 
 class ModelRunner:
@@ -65,6 +83,7 @@ class ModelRunner:
                 self.loop()
 
     def exit(self):
+        self.drain_kv_transfers()
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -136,6 +155,166 @@ class ModelRunner:
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
+        self._initialize_kv_transfer_runtime()
+
+    def _initialize_kv_transfer_runtime(self) -> None:
+        """Create the optional host slab and its one dedicated copy stream."""
+
+        self.pinned_kv_pool = None
+        self._kv_transfer_stream = None
+        self._pending_kv_transfers: dict[int, _PendingKVTransfer] = {}
+        capacity = self.config.cpu_kv_cache_bytes
+        if not capacity:
+            return
+        page_shape = tuple(self.kv_cache[:, :, 0].shape)
+        pool = PinnedKVPool.from_byte_capacity(
+            capacity,
+            tuple(page_shape),
+            self.kv_cache.dtype,
+            max_inflight_transfers=(
+                self.config.cpu_kv_cache_max_inflight_transfers
+            ),
+            max_inflight_bytes=(
+                self.config.cpu_kv_cache_max_inflight_bytes
+            ),
+        )
+        stream = torch.cuda.Stream(device=self.kv_cache.device)
+        self.pinned_kv_pool = pool
+        self._kv_transfer_stream = stream
+
+    @staticmethod
+    def _new_kv_transfer_event() -> torch.cuda.Event:
+        return torch.cuda.Event()
+
+    def _copy_kv_page(
+        self,
+        action: KVTransferAction,
+        host_page: torch.Tensor,
+    ) -> None:
+        gpu_page = self.kv_cache[
+            :, :, action.gpu_lease[0], :action.valid_tokens
+        ]
+        host_extent = host_page[:, :, :action.valid_tokens]
+        if action.kind is KVTransferKind.D2H:
+            host_extent.copy_(gpu_page, non_blocking=True)
+        elif action.kind is KVTransferKind.H2D:
+            gpu_page.copy_(host_extent, non_blocking=True)
+        else:
+            raise ValueError("unknown KV transfer kind")
+
+    def enqueue_kv_transfer(self, action: KVTransferAction) -> bool:
+        """Enqueue one page copy without publishing either residency."""
+
+        pool = getattr(self, "pinned_kv_pool", None)
+        stream = getattr(self, "_kv_transfer_stream", None)
+        pending = getattr(self, "_pending_kv_transfers", None)
+        if pool is None or stream is None or pending is None:
+            return False
+        if action.transfer_id in pending:
+            raise RuntimeError("KV transfer ID is already pending")
+        block_id = action.gpu_lease[0]
+        if not 0 <= block_id < self.kv_cache.size(2):
+            raise IndexError("KV transfer GPU block is outside the cache")
+        if not 0 < action.valid_tokens <= self.kv_cache.size(3):
+            raise ValueError("KV transfer valid-token extent is invalid")
+        host_page = pool.page(action.cpu_lease)
+        expected_shape = tuple(self.kv_cache[:, :, 0].shape)
+        if tuple(host_page.shape) != tuple(expected_shape):
+            raise RuntimeError("pinned and GPU KV page layouts differ")
+        if host_page.dtype != self.kv_cache.dtype:
+            raise RuntimeError("pinned and GPU KV page dtypes differ")
+        if host_page.device.type != "cpu" or not host_page.is_pinned():
+            raise RuntimeError("KV transfer host page must be pinned CPU memory")
+
+        try:
+            ready_event = self._new_kv_transfer_event()
+            completion_event = self._new_kv_transfer_event()
+            producer_stream = torch.cuda.current_stream(self.kv_cache.device)
+            ready_event.record(producer_stream)
+            stream.wait_event(ready_event)
+            with torch.cuda.stream(stream):
+                self._copy_kv_page(action, host_page)
+                completion_event.record(stream)
+            pending[action.transfer_id] = _PendingKVTransfer(
+                action,
+                ready_event,
+                completion_event,
+            )
+        except BaseException as enqueue_error:
+            pending.pop(action.transfer_id, None)
+            self._synchronize_kv_transfer_stream("enqueue", enqueue_error)
+            raise
+        return True
+
+    def _poll_kv_transfer(
+        self,
+        transfer: _PendingKVTransfer,
+        *,
+        wait: bool,
+    ) -> KVTransferCompletion | None:
+        try:
+            if wait:
+                transfer.completion_event.synchronize()
+            elif not transfer.completion_event.query():
+                return None
+        except BaseException as transfer_error:
+            self._synchronize_kv_transfer_stream("completion", transfer_error)
+            return KVTransferCompletion(
+                transfer.action,
+                False,
+                type(transfer_error).__name__,
+            )
+        return KVTransferCompletion(transfer.action, True)
+
+    def _synchronize_kv_transfer_stream(
+        self,
+        context: str,
+        cause: BaseException,
+    ) -> None:
+        try:
+            self._kv_transfer_stream.synchronize()
+        except BaseException as synchronize_error:
+            fatal_error = KVTransferQuiescenceError(
+                "KV copy-stream quiescence could not be confirmed after "
+                f"{context} failure"
+            )
+            add_note = getattr(fatal_error, "add_note", None)
+            if callable(add_note):
+                add_note(f"original {context} failure: {cause!r}")
+            raise fatal_error from synchronize_error
+
+    def poll_kv_transfers(
+        self,
+        wait: bool = False,
+    ) -> tuple[KVTransferCompletion, ...]:
+        """Harvest ready copies; optionally wait for the oldest pending copy."""
+
+        pending = getattr(self, "_pending_kv_transfers", None)
+        if not pending:
+            return ()
+        completions: list[KVTransferCompletion] = []
+        transfer_ids = tuple(pending)
+        for index, transfer_id in enumerate(transfer_ids):
+            transfer = pending.get(transfer_id)
+            if transfer is None:
+                continue
+            completion = self._poll_kv_transfer(
+                transfer,
+                wait=wait and index == 0,
+            )
+            if completion is None:
+                continue
+            del pending[transfer_id]
+            completions.append(completion)
+        return tuple(completions)
+
+    def drain_kv_transfers(self) -> tuple[KVTransferCompletion, ...]:
+        """Wait for and consume every accepted page copy."""
+
+        completions: list[KVTransferCompletion] = []
+        while getattr(self, "_pending_kv_transfers", None):
+            completions.extend(self.poll_kv_transfers(wait=True))
+        return tuple(completions)
 
     def stage_block_tables(self, valid_tables):
         max_len = max(len(block_table) for block_table in valid_tables)
