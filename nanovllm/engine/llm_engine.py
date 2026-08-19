@@ -79,6 +79,11 @@ class LLMEngine:
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
 
+    def tier_snapshot(self) -> dict[str, object]:
+        if not self.config.enable_prefix_cache:
+            return {"enabled": False}
+        return self.scheduler.block_manager.tier_snapshot()
+
     def step(self):
         if self.config.enable_prefix_cache:
             return self._prefix_step()

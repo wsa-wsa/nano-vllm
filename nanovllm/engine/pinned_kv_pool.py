@@ -94,6 +94,12 @@ class PinnedKVPool:
     def num_free_slots(self) -> int:
         return len(self._free_slot_ids)
 
+    def ref_totals(self) -> tuple[int, int]:
+        return (
+            sum(slot.residency_ref_count for slot in self._slots),
+            sum(slot.transfer_ref_count for slot in self._slots),
+        )
+
     @property
     def inflight_transfers(self) -> int:
         return self._inflight_transfers

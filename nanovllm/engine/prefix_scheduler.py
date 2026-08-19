@@ -72,10 +72,16 @@ class PrefixScheduler(Scheduler):
     def observe_h2d(self, byte_count: int, duration_us: int) -> int | None:
         if self.materialization_policy is None:
             return None
-        return self.materialization_policy.observe_h2d(
+        estimate = self.materialization_policy.observe_h2d(
             byte_count,
             duration_us,
         )
+        self.block_manager.record_h2d_observation(
+            byte_count,
+            duration_us,
+            estimate,
+        )
+        return estimate
 
     def observe_prefill(
         self,
@@ -84,10 +90,16 @@ class PrefixScheduler(Scheduler):
     ) -> int | None:
         if self.materialization_policy is None:
             return None
-        return self.materialization_policy.observe_prefill(
+        estimate = self.materialization_policy.observe_prefill(
             token_count,
             duration_us,
         )
+        self.block_manager.record_prefill_observation(
+            token_count,
+            duration_us,
+            estimate,
+        )
+        return estimate
 
     def handle_recoverable_restore_failure(
         self,
@@ -136,6 +148,8 @@ class PrefixScheduler(Scheduler):
             ))
         recorded = tuple(decisions)
         if recorded:
+            for _, decision in recorded:
+                self.block_manager.record_materialization_decision(decision)
             self.last_materialization_decisions += recorded
             self._pending_failure_decisions.extend(recorded)
         return recorded
@@ -505,6 +519,8 @@ class PrefixScheduler(Scheduler):
                 self.block_manager.cancel_sequence_restores(seq)
             raise
         if decisions:
+            for _, decision in decisions:
+                self.block_manager.record_materialization_decision(decision)
             self.last_materialization_decisions += tuple(decisions)
         return action, tuple(blocked)
 
