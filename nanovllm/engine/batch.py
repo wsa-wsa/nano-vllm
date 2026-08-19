@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Protocol
 
+from nanovllm.engine.kv_transfer import KVTransferAction
+
 if TYPE_CHECKING:
     import torch
 
@@ -115,6 +117,7 @@ class SchedulerBatch:
 @dataclass(frozen=True, slots=True)
 class SchedulerOutput:
     batches: tuple[SchedulerBatch, ...]
+    transfer_actions: tuple[KVTransferAction, ...] = ()
 
     @property
     def num_query_tokens(self) -> int:

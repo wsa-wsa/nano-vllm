@@ -8,9 +8,17 @@ import torch.multiprocessing as mp
 from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.kv_transfer import (
+    KVTransferAction,
+    KVTransferCompletion,
+    KVTransferKind,
+)
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.prefix_scheduler import PrefixScheduler
-from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.model_runner import (
+    KVTransferQuiescenceError,
+    ModelRunner,
+)
 
 
 class LLMEngine:
@@ -33,15 +41,37 @@ class LLMEngine:
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
-        scheduler_cls = PrefixScheduler if config.enable_prefix_cache else Scheduler
-        self.scheduler = scheduler_cls(config)
+        if config.enable_prefix_cache:
+            self.scheduler = PrefixScheduler(
+                config,
+                getattr(self.model_runner, "pinned_kv_pool", None),
+            )
+        else:
+            self.scheduler = Scheduler(config)
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.call("exit")
-        del self.model_runner
-        for p in self.ps:
-            p.join()
+        completion_error = None
+        if (
+            self.config.enable_prefix_cache
+            and self.scheduler.block_manager.pinned_kv_pool is not None
+        ):
+            try:
+                completions = self.model_runner.call("drain_kv_transfers")
+                self._finalize_kv_transfers(completions)
+            except BaseException as error:
+                completion_error = error
+        try:
+            self.model_runner.call("exit")
+        except BaseException as error:
+            if completion_error is None:
+                completion_error = error
+        finally:
+            del self.model_runner
+            for p in self.ps:
+                p.join()
+        if completion_error is not None:
+            raise completion_error
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
@@ -60,7 +90,39 @@ class LLMEngine:
         return outputs, num_tokens
 
     def _prefix_step(self):
-        scheduler_output = self.scheduler.schedule()
+        tier_enabled = self.scheduler.block_manager.pinned_kv_pool is not None
+        while True:
+            if tier_enabled:
+                self._finalize_kv_transfers(
+                    self.model_runner.call("poll_kv_transfers", False)
+                )
+            scheduler_output = self.scheduler.schedule()
+            if not tier_enabled:
+                break
+            if scheduler_output.transfer_actions:
+                if scheduler_output.batches:
+                    self._abort_prepared_kv_transfers(
+                        scheduler_output.transfer_actions
+                    )
+                    for batch in reversed(scheduler_output.batches):
+                        self.scheduler.rollback_batch(batch)
+                    raise RuntimeError(
+                        "KV offloads must be scheduled without model batches"
+                    )
+                self._run_kv_transfers(scheduler_output.transfer_actions)
+                continue
+            if not scheduler_output.batches:
+                completions = self.model_runner.call(
+                    "poll_kv_transfers", True
+                )
+                if not completions:
+                    raise RuntimeError(
+                        "an active KV transfer produced no completion"
+                    )
+                self._finalize_kv_transfers(completions)
+                continue
+            break
+
         finished = []
         for batch_index, batch in enumerate(scheduler_output.batches):
             try:
@@ -81,8 +143,145 @@ class LLMEngine:
         ]
         return outputs, num_tokens
 
+    def _run_kv_transfers(
+        self,
+        actions: tuple[KVTransferAction, ...],
+    ) -> None:
+        manager = self.scheduler.block_manager
+        for index, action in enumerate(actions):
+            try:
+                accepted = self.model_runner.call(
+                    "enqueue_kv_transfer", action
+                )
+                if not accepted:
+                    raise RuntimeError("the Runner rejected a prepared KV transfer")
+            except KVTransferQuiescenceError:
+                self._abort_prepared_kv_transfers(actions[index + 1:])
+                raise
+            except BaseException:
+                self._abort_prepared_kv_transfers(actions[index:])
+                raise
+            try:
+                manager.mark_transfer_submitted(action)
+            except BaseException as mark_error:
+                try:
+                    completion = self._wait_for_kv_transfer(action)
+                    state = manager.pending_transfer_state(action)
+                    if state == "submitted":
+                        self._finalize_kv_transfer(completion)
+                    elif state == "prepared":
+                        manager.abort_prepared_transfer(action)
+                except BaseException as cleanup_error:
+                    self._abort_prepared_kv_transfers(actions[index + 1:])
+                    if manager.pending_transfer_state(action) is not None:
+                        raise cleanup_error from mark_error
+                    add_note = getattr(mark_error, "add_note", None)
+                    if callable(add_note):
+                        add_note(
+                            "KV transfer cleanup also raised: "
+                            f"{cleanup_error!r}"
+                        )
+                    raise mark_error
+                self._abort_prepared_kv_transfers(actions[index + 1:])
+                raise mark_error
+            try:
+                completion = self._wait_for_kv_transfer(action)
+                self._finalize_kv_transfer(completion)
+            except BaseException:
+                self._abort_prepared_kv_transfers(actions[index + 1:])
+                raise
+
+    def _wait_for_kv_transfer(
+        self,
+        action: KVTransferAction,
+    ) -> KVTransferCompletion:
+        while True:
+            completions = self.model_runner.call("poll_kv_transfers", True)
+            if not completions:
+                raise RuntimeError("waiting for a KV transfer made no progress")
+            matched = None
+            for completion in completions:
+                if completion.action == action:
+                    matched = completion
+                else:
+                    self._finalize_kv_transfer(completion)
+            if matched is not None:
+                return matched
+
+    def _finalize_kv_transfers(
+        self,
+        completions: tuple[KVTransferCompletion, ...],
+    ) -> None:
+        first_error = None
+        for completion in completions:
+            try:
+                self._finalize_kv_transfer(completion)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                else:
+                    add_note = getattr(first_error, "add_note", None)
+                    if callable(add_note):
+                        add_note(
+                            "additional KV completion failure: "
+                            f"{error!r}"
+                        )
+        if first_error is not None:
+            raise first_error
+
+    def _finalize_kv_transfer(
+        self,
+        completion: KVTransferCompletion,
+    ) -> None:
+        action = completion.action
+        if action.kind is not KVTransferKind.D2H:
+            raise RuntimeError("the pressure path only accepts D2H completions")
+        manager = self.scheduler.block_manager
+        try:
+            completed = manager.complete_transfer(completion)
+        except BaseException as completion_error:
+            state = manager.pending_transfer_state(action)
+            try:
+                if state == "submitted":
+                    manager.complete_transfer(
+                        KVTransferCompletion(
+                            action,
+                            False,
+                            "manager_commit_failure",
+                        )
+                    )
+                elif state == "prepared":
+                    manager.abort_prepared_transfer(action)
+            except BaseException as cleanup_error:
+                add_note = getattr(completion_error, "add_note", None)
+                if callable(add_note):
+                    add_note(
+                        "KV transfer rollback also raised: "
+                        f"{cleanup_error!r}"
+                    )
+                if manager.pending_transfer_state(action) is not None:
+                    raise cleanup_error from completion_error
+            raise completion_error
+        if not completed:
+            error = completion.error_class or "unclassified copy failure"
+            raise RuntimeError(f"D2H transfer failed: {error}")
+        manager.drop_offloaded_gpu(action)
+
+    def _abort_prepared_kv_transfers(
+        self,
+        actions: tuple[KVTransferAction, ...],
+    ) -> None:
+        for action in reversed(actions):
+            self.scheduler.block_manager.abort_prepared_transfer(action)
+
     def is_finished(self):
-        return self.scheduler.is_finished()
+        if not self.scheduler.is_finished():
+            return False
+        if not self.config.enable_prefix_cache:
+            return True
+        if self.scheduler.block_manager.pinned_kv_pool is None:
+            return True
+        return not self.model_runner.call("has_pending_kv_transfers")
 
     def generate(
         self,

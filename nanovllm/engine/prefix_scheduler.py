@@ -3,6 +3,7 @@ from __future__ import annotations
 from itertools import count
 
 from nanovllm.engine.prefix_block_manager import PrefixBlockManager
+from nanovllm.engine.pinned_kv_pool import PinnedKVPool
 from nanovllm.engine.batch import (
     BatchPhase,
     RunnerOutput,
@@ -24,8 +25,13 @@ class PrefixScheduler(Scheduler):
 
     block_manager_cls = PrefixBlockManager
 
-    def __init__(self, config):
+    def __init__(
+        self,
+        config,
+        pinned_kv_pool: PinnedKVPool | None = None,
+    ):
         super().__init__(config)
+        self.block_manager.pinned_kv_pool = pinned_kv_pool
         self.max_num_prefill_tokens = (
             getattr(config, "max_num_prefill_tokens", None)
             or config.max_num_batched_tokens
@@ -43,6 +49,13 @@ class PrefixScheduler(Scheduler):
         )
         self._single_slot_resume_turn = False
 
+    def is_finished(self) -> bool:
+        return (
+            super().is_finished()
+            and not self._inflight
+            and not self.block_manager.has_pending_transfers()
+        )
+
     def schedule(self) -> SchedulerOutput:
         if self._inflight:
             raise RuntimeError("the previous Prefix batch has not been finalized")
@@ -57,7 +70,13 @@ class PrefixScheduler(Scheduler):
             raise
 
     def _build_schedule(self) -> SchedulerOutput:
+        if (
+            self.block_manager.pinned_kv_pool is not None
+            and self.block_manager.has_pending_transfers()
+        ):
+            return SchedulerOutput(())
         batches: list[SchedulerBatch] = []
+        blocked_allocations: list[Sequence] = []
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
         if has_fresh:
             fresh_budget = min(
@@ -68,6 +87,7 @@ class PrefixScheduler(Scheduler):
                     BatchPhase.FRESH_PREFILL,
                     fresh_budget,
                     self.max_num_seqs,
+                    blocked_allocations,
                 )
                 if fresh is not None or not self.running:
                     break
@@ -111,6 +131,7 @@ class PrefixScheduler(Scheduler):
                 BatchPhase.RESUMED_PREFILL,
                 resume_token_budget,
                 resume_seq_budget,
+                blocked_allocations,
             )
             if resume is not None:
                 batches.append(resume)
@@ -124,6 +145,18 @@ class PrefixScheduler(Scheduler):
                     batches.append(decode)
 
         if not batches:
+            action = None
+            if self.block_manager.pinned_kv_pool is not None:
+                if blocked_allocations:
+                    action = self.block_manager.prepare_allocation_offload(
+                        blocked_allocations[0]
+                    )
+                else:
+                    action = self.block_manager.prepare_pressure_offload()
+                if action is not None:
+                    return SchedulerOutput((), (action,))
+                if self.block_manager.has_pending_transfers():
+                    return SchedulerOutput(())
             raise RuntimeError("no request can make progress under current KV capacity")
 
         output = SchedulerOutput(tuple(batches))
@@ -135,6 +168,7 @@ class PrefixScheduler(Scheduler):
         phase: BatchPhase,
         token_budget: int,
         sequence_budget: int,
+        blocked_allocations: list[Sequence] | None = None,
     ) -> SchedulerBatch | None:
         if not self.waiting or token_budget <= 0 or sequence_budget <= 0:
             return None
@@ -159,6 +193,8 @@ class PrefixScheduler(Scheduler):
                         self.block_manager.deallocate(seq)
                         raise
                     if not allocated:
+                        if blocked_allocations is not None:
+                            blocked_allocations.append(seq)
                         continue
                     allocated_now = True
                 provisional.append(seq)

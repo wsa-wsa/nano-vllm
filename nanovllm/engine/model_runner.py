@@ -308,6 +308,9 @@ class ModelRunner:
             completions.append(completion)
         return tuple(completions)
 
+    def has_pending_kv_transfers(self) -> bool:
+        return bool(getattr(self, "_pending_kv_transfers", None))
+
     def drain_kv_transfers(self) -> tuple[KVTransferCompletion, ...]:
         """Wait for and consume every accepted page copy."""
 
