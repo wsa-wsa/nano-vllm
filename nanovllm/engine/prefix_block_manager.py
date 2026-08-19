@@ -43,6 +43,7 @@ class _PrefixEntry:
     gpu_lease: GpuLease | None
     cpu_lease: HostLease | None = None
     active_transfer_id: int | None = None
+    restore_waiters: dict[Hashable, None] = field(default_factory=dict)
     last_access: int = 0
     children: dict[TokenBlock, _PrefixEntry] = field(default_factory=dict)
 
@@ -284,6 +285,8 @@ class _BlockPrefixTree:
             raise RuntimeError("cannot discard a resident prefix entry")
         if node.active_transfer_id is not None:
             raise RuntimeError("cannot discard a transferring prefix entry")
+        if node.restore_waiters:
+            raise RuntimeError("cannot discard a prefix entry with restore waiters")
         parent = node.parent
         siblings = (
             parent.children
@@ -319,6 +322,7 @@ class _BlockPrefixTree:
                 not self._is_indexed(node)
                 or node.last_access != stamp
                 or gpu_lease is None
+                or node.restore_waiters
             ):
                 continue
             if gpu_lease in protected:
@@ -495,8 +499,11 @@ class PrefixBlockManager:
         self._prefix_tree._attach_cpu_lease(entry_id, cpu_lease)
 
     def _detach_cpu_lease(self, entry_id: PrefixEntryId) -> HostLease:
-        if self._prefix_tree.entry(entry_id).active_transfer_id is not None:
+        entry = self._prefix_tree.entry(entry_id)
+        if entry.active_transfer_id is not None:
             raise RuntimeError("cannot detach a CPU lease during a transfer")
+        if entry.restore_waiters:
+            raise RuntimeError("cannot detach a CPU lease with restore waiters")
         return self._prefix_tree._detach_cpu_lease(entry_id)
 
     def _discard_entry(self, entry_id: PrefixEntryId) -> None:
@@ -522,6 +529,7 @@ class PrefixBlockManager:
             entry.gpu_lease is None
             or entry.cpu_lease is not None
             or entry.active_transfer_id is not None
+            or entry.restore_waiters
         ):
             return None
         gpu_lease = self._resolve_gpu_lease(entry_id)
@@ -569,27 +577,130 @@ class PrefixBlockManager:
             raise
         return action
 
+    def request_restore(
+        self,
+        entry_id: PrefixEntryId,
+        waiter_id: Hashable,
+    ) -> tuple[KVTransferAction | None, bool]:
+        """Join or prepare one CPU-to-GPU restore without exposing its page."""
+
+        pool = self.pinned_kv_pool
+        if pool is None:
+            return None, False
+        entry = self._prefix_tree.entry(entry_id)
+        if entry.gpu_lease is not None:
+            return None, False
+        if entry.active_transfer_id is not None:
+            transaction = self._pending_transfers.get(entry.active_transfer_id)
+            if (
+                transaction is None
+                or transaction.action.kind is not KVTransferKind.H2D
+                or transaction.action.entry_id != entry_id
+                or transaction.action.entry_epoch != entry.entry_epoch
+            ):
+                return None, False
+            entry.restore_waiters.setdefault(waiter_id, None)
+            return transaction.action, False
+        if entry.cpu_lease is None:
+            return None, False
+
+        cpu_lease = entry.cpu_lease
+        if not pool.try_pin_for_transfer(cpu_lease):
+            return None, False
+        gpu_lease = self._reserve_hidden_gpu_lease()
+        if gpu_lease is None:
+            pool.unpin_after_transfer(cpu_lease)
+            return None, False
+        action = KVTransferAction(
+            transfer_id=next(self._transfer_ids),
+            kind=KVTransferKind.H2D,
+            entry_id=entry.entry_id,
+            entry_epoch=entry.entry_epoch,
+            gpu_lease=gpu_lease,
+            cpu_lease=cpu_lease,
+            valid_tokens=len(entry.block_tokens),
+        )
+        try:
+            entry.active_transfer_id = action.transfer_id
+            entry.restore_waiters[waiter_id] = None
+            self._pending_transfers[action.transfer_id] = _TransferTransaction(
+                action
+            )
+        except BaseException:
+            self._pending_transfers.pop(action.transfer_id, None)
+            entry.restore_waiters.pop(waiter_id, None)
+            if entry.active_transfer_id == action.transfer_id:
+                entry.active_transfer_id = None
+            self._release(
+                gpu_lease[0], "transfer_pin_count", gpu_lease[1]
+            )
+            pool.unpin_after_transfer(cpu_lease)
+            raise
+        return action, True
+
+    def cancel_restore_waiter(
+        self,
+        entry_id: PrefixEntryId,
+        waiter_id: Hashable,
+    ) -> bool:
+        entry = self._prefix_tree.entry(entry_id)
+        if waiter_id not in entry.restore_waiters:
+            return False
+        del entry.restore_waiters[waiter_id]
+        transfer_id = entry.active_transfer_id
+        if transfer_id is None or entry.restore_waiters:
+            return True
+        transaction = self._pending_transfers.get(transfer_id)
+        if (
+            transaction is not None
+            and transaction.action.kind is KVTransferKind.H2D
+            and not transaction.submitted
+        ):
+            self._rollback_restore(transaction)
+        return True
+
+    def _reserve_hidden_gpu_lease(self) -> GpuLease | None:
+        self.evict_cached_blocks_until_free(1)
+        if not self.free_block_ids:
+            return None
+        block_id = self.free_block_ids.popleft()
+        block = self.blocks[block_id]
+        if block.ref_count:
+            raise RuntimeError("free GPU KV block still has references")
+        self._detach_gpu_residency_if_indexed((block_id, block.generation))
+        block.generation += 1
+        block.transfer_pin_count = 1
+        return block_id, block.generation
+
     def mark_transfer_submitted(self, action: KVTransferAction) -> None:
         transaction = self._transfer_transaction(action)
         if transaction.submitted:
             raise RuntimeError("KV transfer was already submitted")
-        self._validate_offload(action)
+        self._validate_transfer(action)
         transaction.submitted = True
 
     def abort_prepared_transfer(self, action: KVTransferAction) -> None:
         transaction = self._transfer_transaction(action)
         if transaction.submitted:
             raise RuntimeError("cannot abort an already-submitted KV transfer")
-        self._validate_offload(action)
-        self._rollback_offload(transaction)
+        self._validate_transfer(action)
+        if action.kind is KVTransferKind.D2H:
+            self._rollback_offload(transaction)
+        else:
+            self._rollback_restore(transaction)
 
-    def complete_transfer(self, completion: KVTransferCompletion) -> bool:
-        """Commit a quiescent D2H result or restore the GPU-only state."""
+    def complete_transfer(
+        self,
+        completion: KVTransferCompletion,
+    ) -> bool | tuple[Hashable, ...]:
+        """Commit a quiescent tier transfer or restore its source residency."""
 
         action = completion.action
         transaction = self._transfer_transaction(action)
         if not transaction.submitted:
             raise RuntimeError("cannot complete an unsubmitted KV transfer")
+        if action.kind is KVTransferKind.H2D:
+            return self._complete_restore(transaction, completion)
         try:
             entry = self._validate_offload(action)
         except BaseException as stale_error:
@@ -648,14 +759,19 @@ class PrefixBlockManager:
         self,
         action: KVTransferAction,
     ) -> _TransferTransaction:
-        if action.kind is not KVTransferKind.D2H:
-            raise RuntimeError("only D2H transfer transactions are implemented")
         transaction = self._pending_transfers.get(action.transfer_id)
         if transaction is None:
             raise RuntimeError("KV transfer transaction is not pending")
         if transaction.action != action:
             raise RuntimeError("KV transfer action identity does not match")
         return transaction
+
+    def _validate_transfer(self, action: KVTransferAction) -> _PrefixEntry:
+        if action.kind is KVTransferKind.D2H:
+            return self._validate_offload(action)
+        if action.kind is KVTransferKind.H2D:
+            return self._validate_restore(action)
+        raise RuntimeError("unknown KV transfer kind")
 
     def _validate_offload(self, action: KVTransferAction) -> _PrefixEntry:
         pool = self._require_pinned_pool()
@@ -710,6 +826,145 @@ class PrefixBlockManager:
         entry = self._prefix_tree._entries_by_id.get(action.entry_id)
         if entry is not None and entry.active_transfer_id == action.transfer_id:
             entry.active_transfer_id = None
+        del self._pending_transfers[action.transfer_id]
+
+    def _complete_restore(
+        self,
+        transaction: _TransferTransaction,
+        completion: KVTransferCompletion,
+    ) -> tuple[Hashable, ...]:
+        action = transaction.action
+        try:
+            entry = self._validate_restore(action)
+        except BaseException as stale_error:
+            self._cleanup_stale_restore(transaction)
+            raise RuntimeError("stale H2D completion was rejected") from stale_error
+        if not completion.succeeded:
+            self._rollback_restore(transaction)
+            return ()
+
+        waiters = tuple(entry.restore_waiters)
+        try:
+            block_id, generation = action.gpu_lease
+            self._retain(block_id, "cache_ref_count", generation)
+            self._release(
+                block_id,
+                "transfer_pin_count",
+                generation,
+            )
+            self._require_pinned_pool().unpin_after_transfer(
+                action.cpu_lease
+            )
+            self._prefix_tree._attach_gpu_lease(
+                action.entry_id, action.gpu_lease
+            )
+        except BaseException:
+            self._rollback_restore_commit(transaction, entry)
+            raise
+        entry.active_transfer_id = None
+        entry.restore_waiters.clear()
+        del self._pending_transfers[action.transfer_id]
+        return waiters
+
+    def _rollback_restore_commit(
+        self,
+        transaction: _TransferTransaction,
+        entry: _PrefixEntry,
+    ) -> None:
+        """Converge any partially applied H2D publication to CPU-only."""
+
+        action = transaction.action
+        tree = self._prefix_tree
+        mapped_entry_id = tree._entry_id_by_gpu_lease.get(action.gpu_lease)
+        if mapped_entry_id not in (None, action.entry_id):
+            raise RuntimeError("failed H2D commit aliased its GPU lease")
+        if entry.gpu_lease not in (None, action.gpu_lease):
+            raise RuntimeError("failed H2D commit replaced the entry GPU lease")
+        if mapped_entry_id == action.entry_id:
+            del tree._entry_id_by_gpu_lease[action.gpu_lease]
+        if entry.gpu_lease == action.gpu_lease:
+            entry.gpu_lease = None
+        block_id, generation = action.gpu_lease
+        block = self.blocks[block_id]
+        if block.generation != generation:
+            raise RuntimeError("failed H2D commit changed GPU generation")
+        if block.cache_ref_count > 1 or block.transfer_pin_count > 1:
+            raise RuntimeError("failed H2D commit left aliased GPU references")
+        block.cache_ref_count = 0
+        block.transfer_pin_count = 0
+        self._release_if_unreferenced(block)
+
+        pool = self._require_pinned_pool()
+        refs = pool.refs(action.cpu_lease)
+        if refs == (1, 1):
+            pool.unpin_after_transfer(action.cpu_lease)
+        elif refs != (1, 0):
+            raise RuntimeError("failed H2D commit left invalid host references")
+        entry.active_transfer_id = None
+        entry.restore_waiters.clear()
+        del self._pending_transfers[action.transfer_id]
+
+    def _validate_restore(self, action: KVTransferAction) -> _PrefixEntry:
+        pool = self._require_pinned_pool()
+        entry = self._prefix_tree.entry(action.entry_id)
+        if (
+            entry.entry_epoch != action.entry_epoch
+            or entry.gpu_lease is not None
+            or entry.cpu_lease != action.cpu_lease
+            or entry.active_transfer_id != action.transfer_id
+            or len(entry.block_tokens) != action.valid_tokens
+        ):
+            raise RuntimeError("H2D entry identity changed")
+        if pool.refs(action.cpu_lease) != (1, 1):
+            raise RuntimeError("H2D CPU lease or transfer pin is stale")
+        block_id, generation = action.gpu_lease
+        if not 0 <= block_id < len(self.blocks):
+            raise RuntimeError("H2D destination is outside the GPU cache")
+        block = self.blocks[block_id]
+        if (
+            block.generation != generation
+            or block.transfer_pin_count != 1
+            or block.sequence_ref_count
+            or block.cache_ref_count
+            or block.pin_ref_count
+            or action.gpu_lease in self._prefix_tree._entry_id_by_gpu_lease
+        ):
+            raise RuntimeError("H2D hidden GPU destination is stale or visible")
+        return entry
+
+    def _rollback_restore(self, transaction: _TransferTransaction) -> None:
+        action = transaction.action
+        entry = self._validate_restore(action)
+        self._require_pinned_pool().unpin_after_transfer(action.cpu_lease)
+        self._release(
+            action.gpu_lease[0],
+            "transfer_pin_count",
+            action.gpu_lease[1],
+        )
+        entry.active_transfer_id = None
+        entry.restore_waiters.clear()
+        del self._pending_transfers[action.transfer_id]
+
+    def _cleanup_stale_restore(
+        self,
+        transaction: _TransferTransaction,
+    ) -> None:
+        action = transaction.action
+        pool = self._require_pinned_pool()
+        try:
+            if pool.refs(action.cpu_lease) == (1, 1):
+                pool.unpin_after_transfer(action.cpu_lease)
+        except (IndexError, RuntimeError):
+            pass
+        block_id, generation = action.gpu_lease
+        if 0 <= block_id < len(self.blocks):
+            block = self.blocks[block_id]
+            if block.generation == generation and block.transfer_pin_count > 0:
+                self._release(block_id, "transfer_pin_count", generation)
+        entry = self._prefix_tree._entries_by_id.get(action.entry_id)
+        if entry is not None and entry.active_transfer_id == action.transfer_id:
+            entry.active_transfer_id = None
+            entry.restore_waiters.clear()
         del self._pending_transfers[action.transfer_id]
 
     def _require_pinned_pool(self) -> PinnedKVPool:
@@ -1027,6 +1282,8 @@ class PrefixBlockManager:
         return matched_tokens
 
     def clear_prefix_cache(self) -> int:
+        if self._pending_transfers:
+            raise RuntimeError("cannot clear prefix entries with active transfers")
         cpu_leases = tuple(self._prefix_tree._entry_id_by_cpu_lease)
         if cpu_leases:
             pool = self._require_pinned_pool()
