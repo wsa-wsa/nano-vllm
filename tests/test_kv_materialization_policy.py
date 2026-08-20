@@ -27,12 +27,13 @@ from tests.prefix_cache_test_support import assert_manager_invariants
 
 
 def policy(*, bandwidth=1_000_000, throughput=1_000_000,
-           readonly_us=1, hysteresis=0):
+           readonly_us=1, max_restore_output_tokens=0, hysteresis=0):
     return KVMaterializationPolicy(
         h2d_bytes_per_second=bandwidth,
         prefill_tokens_per_second=throughput,
         h2d_fixed_overhead_us=0,
         readonly_query_us=readonly_us,
+        max_restore_output_tokens=max_restore_output_tokens,
         restore_hysteresis_percent=hysteresis,
         ewma_sample_weight=1,
         ewma_weight_scale=1,
@@ -171,6 +172,53 @@ class KVMaterializationPolicyTests(unittest.TestCase):
             MaterializationKind.JOIN_RESTORE,
         )
 
+    def test_shared_restore_amortizes_copy_but_not_readonly_queries(self):
+        strategy = policy(readonly_us=25)
+        one = MaterializationSnapshot(
+            80,
+            40,
+            needs_readonly_query=True,
+        )
+        four = MaterializationSnapshot(
+            80,
+            40,
+            needs_readonly_query=True,
+            reuse_count=4,
+        )
+        self.assertEqual(strategy.estimate(one), (105, 40))
+        self.assertEqual(strategy.estimate(four), (180, 160))
+        self.assertEqual(strategy.choose(one).kind, MaterializationKind.RECOMPUTE)
+        self.assertEqual(strategy.choose(four).kind, MaterializationKind.RECOMPUTE)
+
+        without_readonly = MaterializationSnapshot(80, 40, reuse_count=4)
+        self.assertEqual(strategy.estimate(without_readonly), (80, 160))
+        self.assertEqual(
+            strategy.choose(without_readonly).kind,
+            MaterializationKind.RESTORE,
+        )
+
+    def test_long_shared_decode_load_can_cross_over_to_recompute(self):
+        strategy = policy(max_restore_output_tokens=64)
+        short = MaterializationSnapshot(
+            20,
+            40,
+            needs_readonly_query=True,
+            output_tokens=1,
+        )
+        long = MaterializationSnapshot(
+            20,
+            40,
+            needs_readonly_query=True,
+            output_tokens=128,
+        )
+        self.assertEqual(strategy.choose(short).kind, MaterializationKind.RESTORE)
+        self.assertEqual(strategy.estimate(long), (21, 40))
+        self.assertEqual(strategy.choose(long).kind, MaterializationKind.RECOMPUTE)
+        self.assertEqual(
+            strategy.choose(long).reason,
+            MaterializationReason.DECODE_LOAD,
+        )
+
     def test_disabled_tier_ignores_policy_and_preserves_schedule_bytes(self):
         unused = Mock(spec=KVMaterializationPolicy)
         targets = (
@@ -270,18 +318,19 @@ class KVMaterializationSchedulerTests(unittest.TestCase):
                 if resumed:
                     request.append_token(99)
                 cost = target.block_manager.sequence_materialization_cost(request)
-                self.assertEqual(cost[1:], (len(cached), False, finishes))
+                self.assertEqual(cost[1:4], (len(cached), False, finishes))
+                self.assertGreater(cost[4], 0)
 
         target = policy_scheduler(blocks=2, slots=2)
         cpu_entries(target, tuple(range(40, 48)))
         request = sequence(tuple(range(40, 48)))
         manager = target.block_manager
-        self.assertEqual(manager.sequence_materialization_cost(request)[1:],
-                         (BLOCK_SIZE, False, False))
+        self.assertEqual(manager.sequence_materialization_cost(request)[1:4],
+                         (2 * BLOCK_SIZE, False, True))
         action, is_leader = manager.request_sequence_restore(request)
         self.assertTrue(is_leader)
         complete_restore(target, action)
-        self.assertEqual(manager.sequence_materialization_cost(request)[1:],
+        self.assertEqual(manager.sequence_materialization_cost(request)[1:4],
                          (BLOCK_SIZE, False, True))
 
     def test_followers_join_one_restore_for_two_four_or_eight_requests(self):
@@ -301,6 +350,10 @@ class KVMaterializationSchedulerTests(unittest.TestCase):
                 decisions = target.last_materialization_decisions
                 self.assertEqual(len(decisions), count)
                 self.assertEqual(decisions[0][1].kind, MaterializationKind.RESTORE)
+                self.assertEqual(
+                    decisions[0][1].recompute_us,
+                    BLOCK_SIZE * count,
+                )
                 self.assertTrue(all(
                     decision.kind is MaterializationKind.JOIN_RESTORE
                     for _, decision in decisions[1:]

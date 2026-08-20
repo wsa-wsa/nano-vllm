@@ -18,6 +18,7 @@ class MaterializationReason(str, Enum):
     CAPACITY_PENDING = "capacity_pending"
     CAPACITY_UNAVAILABLE = "capacity_unavailable"
     TRANSFER_FAILURE = "transfer_failure"
+    DECODE_LOAD = "decode_load"
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,12 +29,18 @@ class MaterializationSnapshot:
     restore_admissible: bool = True
     capacity_wait: bool = False
     needs_readonly_query: bool = False
+    reuse_count: int = 1
+    output_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.restore_bytes <= 0:
             raise ValueError("restore_bytes must be positive")
         if self.recompute_tokens <= 0:
             raise ValueError("recompute_tokens must be positive")
+        if self.reuse_count <= 0:
+            raise ValueError("reuse_count must be positive")
+        if self.output_tokens < 0:
+            raise ValueError("output_tokens must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,12 +97,15 @@ class KVMaterializationPolicy:
         prefill_tokens_per_second: int = 20_000,
         h2d_fixed_overhead_us: int = 20,
         readonly_query_us: int = 1,
+        max_restore_output_tokens: int = 64,
         restore_hysteresis_percent: int = 10,
         ewma_sample_weight: int = 1,
         ewma_weight_scale: int = 4,
     ) -> None:
         if h2d_fixed_overhead_us < 0:
             raise ValueError("H2D fixed overhead must be non-negative")
+        if max_restore_output_tokens < 0:
+            raise ValueError("max restore output tokens must be non-negative")
         if not 0 <= restore_hysteresis_percent < 100:
             raise ValueError("restore hysteresis must be in [0, 100)")
         self.h2d_bandwidth = BoundedEWMA(
@@ -120,6 +130,7 @@ class KVMaterializationPolicy:
             ewma_weight_scale,
         )
         self.h2d_fixed_overhead_us = h2d_fixed_overhead_us
+        self.max_restore_output_tokens = max_restore_output_tokens
         self.restore_hysteresis_percent = restore_hysteresis_percent
 
     @staticmethod
@@ -141,6 +152,12 @@ class KVMaterializationPolicy:
             else:
                 kind = MaterializationKind.RECOMPUTE
                 reason = MaterializationReason.CAPACITY_UNAVAILABLE
+        elif (
+            self.max_restore_output_tokens
+            and snapshot.output_tokens > self.max_restore_output_tokens
+        ):
+            kind = MaterializationKind.RECOMPUTE
+            reason = MaterializationReason.DECODE_LOAD
         elif restore_us * 100 <= (
             recompute_us * (100 - self.restore_hysteresis_percent)
         ):
@@ -165,8 +182,10 @@ class KVMaterializationPolicy:
             self.h2d_bandwidth.value,
         )
         if snapshot.needs_readonly_query:
-            restore_us += self.readonly_query_latency.value
-        recompute_us = self._ceil_div(
+            restore_us += (
+                self.readonly_query_latency.value * snapshot.reuse_count
+            )
+        recompute_us = snapshot.reuse_count * self._ceil_div(
             snapshot.recompute_tokens * 1_000_000,
             self.prefill_throughput.value,
         )

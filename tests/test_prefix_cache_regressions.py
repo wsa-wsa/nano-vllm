@@ -5,11 +5,19 @@ import torch
 
 from nanovllm.engine.prefix_block_manager import PrefixBlockManager
 from nanovllm.engine.prefix_scheduler import PrefixScheduler
-from nanovllm.engine.batch import BatchPhase, COWAction, RunnerOutput
+from nanovllm.engine.batch import (
+    BatchPhase,
+    COWAction,
+    RunnerOutput,
+    SampleTarget,
+    ScheduledSequence,
+    SchedulerBatch,
+)
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.prefix_coalescer import PrefixCoalescer, PrefixRequest
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.sampling_params import SamplingParams
+from nanovllm.utils.context import get_context, reset_context
 from tests.prefix_cache_test_support import (
     assert_manager_invariants,
     block_state,
@@ -229,6 +237,49 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         self.assertIn(decodes[2].seq_id, second_ids)
         self.assertNotEqual(first_ids, second_ids)
 
+    def test_decode_commit_does_not_republish_completed_prompt(self):
+        target = scheduler()
+        seq = active_decode(target, [10, 11], 12)
+        seq.max_tokens = 2
+        output = target.schedule()
+        batch, = output.batches
+
+        def unexpected(*_args, **_kwargs):
+            raise AssertionError("Decode touched completed-Prompt metadata")
+
+        target.block_manager.publish_computed_prefix = unexpected
+        target.prefix_coalescer.discard = unexpected
+        self.assertEqual(target.commit_batch(batch, runner_output(batch)), [seq])
+        self.assertTrue(seq.is_finished)
+
+    def test_identity_sample_rows_skip_explicit_gpu_gather(self):
+        seq = sequence([1, 2])
+        seq.block_table[:] = [0]
+        plan = ScheduledSequence.from_sequence(
+            seq,
+            block_size=BLOCK_SIZE,
+            query_start=1,
+            query_token_count=1,
+        )
+        runner = object.__new__(ModelRunner)
+        runner.block_size = BLOCK_SIZE
+        runner._to_cuda = lambda values, dtype: torch.tensor(values, dtype=dtype)
+        runner.stage_block_tables = lambda tables: torch.tensor(tables)
+
+        identity = SchedulerBatch(
+            1,
+            BatchPhase.DECODE,
+            (plan,),
+            sample_targets=(SampleTarget(0, 0),),
+        )
+        runner._prepare_scheduled(identity, paged=True)
+        self.assertIsNone(get_context().sample_indices)
+
+        sparse = SchedulerBatch(2, BatchPhase.DECODE, (plan,))
+        runner._prepare_scheduled(sparse, paged=True)
+        self.assertEqual(get_context().sample_indices.numel(), 0)
+        reset_context()
+
     def test_generation_invalidates_evicted_prefix(self):
         manager = PrefixBlockManager(1, BLOCK_SIZE)
         first = sequence([7])
@@ -312,7 +363,7 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         self.assertEqual(manager.cached_prefix_tokens(other.prompt_token_ids), 0)
         self.assertTrue(assert_manager_invariants(manager, (follower,)))
 
-    def test_fresh_admission_uses_two_prefix_probes(self):
+    def test_fresh_admission_skips_impossible_coalescing_probe(self):
         target = scheduler()
         request = sequence([1, 2, 3])
         target.add(request)
@@ -326,9 +377,36 @@ class PrefixCacheRegressionTests(unittest.TestCase):
 
         target.block_manager._prefix_tree.match_entries = counted_match
         output = target.schedule()
-        self.assertEqual(probes, 2)  # one policy view, one atomic allocation
+        self.assertEqual(probes, 1)  # only the atomic allocation probe remains
         target.rollback_batch(output.batches[0])
         self.assertTrue(assert_manager_invariants(target.block_manager, (request,)))
+
+    def test_long_outputs_bypass_inflight_coalescing(self):
+        config = SimpleNamespace(
+            max_num_seqs=8,
+            max_num_batched_tokens=16,
+            max_num_prefill_tokens=16,
+            eos=-1,
+            kvcache_block_size=BLOCK_SIZE,
+            num_kvcache_blocks=32,
+            prefix_coalescing_min_tokens=2,
+            prefix_coalescing_min_saved_tokens=0,
+            prefix_coalescing_max_output_tokens=64,
+        )
+        target = PrefixScheduler(config)
+        requests = (sequence([1, 2, 3], 128), sequence([1, 2, 4], 128))
+        for request in requests:
+            target.add(request)
+
+        output = target.schedule()
+        batch, = output.batches
+        self.assertEqual(len(batch.sequences), 2)
+        self.assertEqual(
+            [plan.query_token_count for plan in batch.sequences],
+            [3, 3],
+        )
+        target.rollback_batch(batch)
+        self.assertTrue(assert_manager_invariants(target.block_manager, requests))
 
     def test_leaf_eviction_requeues_touched_parent_without_heap_tie(self):
         manager = PrefixBlockManager(2, BLOCK_SIZE)

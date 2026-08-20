@@ -1121,7 +1121,7 @@ class PrefixBlockManager:
     def sequence_materialization_cost(
         self,
         seq: Sequence,
-    ) -> tuple[int, int, bool, bool] | None:
+    ) -> tuple[int, int, bool, bool, PrefixEntryId] | None:
         """Return H2D cost inputs and whether restore finishes the Prompt."""
 
         pool = self.pinned_kv_pool
@@ -1130,10 +1130,37 @@ class PrefixBlockManager:
         candidate = self._sequence_restore_entry(seq)
         if pool is None or candidate is None:
             return None
-        entry, matched_width, finishes_prompt = candidate
-        restore_bytes = (
-            pool.page_bytes * len(entry.block_tokens) + self.block_size - 1
-        ) // self.block_size
+        entry, _, _ = candidate
+        entry_ids, logical_tokens = self._prefix_tree.match_entries(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            touch=False,
+        )
+        remaining = logical_tokens
+        restore_bytes = recompute_tokens = 0
+        found = False
+        for entry_id in entry_ids:
+            item = self._prefix_tree.entry(entry_id)
+            width = min(len(item.block_tokens), remaining)
+            if width <= 0:
+                break
+            remaining -= width
+            if entry_id == entry.entry_id:
+                found = True
+            if not found:
+                continue
+            if item.gpu_lease is not None or item.cpu_lease is None:
+                break
+            restore_bytes += (
+                pool.page_bytes * width + self.block_size - 1
+            ) // self.block_size
+            recompute_tokens += width
+        if not recompute_tokens:
+            return None
+        finishes_prompt = (
+            logical_tokens - remaining == seq.num_prompt_tokens
+            and seq.num_tokens == seq.num_prompt_tokens
+        )
         transaction = self._pending_transfers.get(entry.active_transfer_id)
         active_h2d = bool(
             transaction is not None
@@ -1141,7 +1168,13 @@ class PrefixBlockManager:
             and transaction.action.entry_id == entry.entry_id
             and transaction.action.entry_epoch == entry.entry_epoch
         )
-        return restore_bytes, matched_width, active_h2d, finishes_prompt
+        return (
+            restore_bytes,
+            recompute_tokens,
+            active_h2d,
+            finishes_prompt,
+            entry.entry_id,
+        )
 
     def cancel_sequence_restores(self, seq: Sequence) -> int:
         if self.pinned_kv_pool is None:

@@ -64,6 +64,9 @@ class KVTransferRuntimeDisabledTests(unittest.TestCase):
             self.assertEqual(config.cpu_kv_cache_bytes, 0)
             self.assertEqual(config.cpu_kv_cache_max_inflight_transfers, 2)
             self.assertIsNone(config.cpu_kv_cache_max_inflight_bytes)
+            self.assertEqual(config.prefix_coalescing_min_saved_tokens, 1280)
+            self.assertEqual(config.prefix_coalescing_max_output_tokens, 64)
+            self.assertEqual(config.cpu_kv_cache_max_restore_output_tokens, 64)
 
             invalid = (
                 (
@@ -80,6 +83,16 @@ class KVTransferRuntimeDisabledTests(unittest.TestCase):
                     dict(cpu_kv_cache_max_inflight_bytes=0),
                     ValueError,
                     "positive",
+                ),
+                (
+                    dict(prefix_coalescing_max_output_tokens=-1),
+                    ValueError,
+                    "non-negative",
+                ),
+                (
+                    dict(cpu_kv_cache_max_restore_output_tokens=-1),
+                    ValueError,
+                    "non-negative",
                 ),
                 (
                     dict(cpu_kv_cache_bytes=1),

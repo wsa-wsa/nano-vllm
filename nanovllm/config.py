@@ -14,7 +14,8 @@ class Config:
     tensor_parallel_size: int = 1
     enable_prefix_cache: bool = False
     prefix_coalescing_min_tokens: int = 256
-    prefix_coalescing_min_saved_tokens: int = 1024
+    prefix_coalescing_min_saved_tokens: int = 1280
+    prefix_coalescing_max_output_tokens: int = 64
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
     eos: int = -1
@@ -23,6 +24,7 @@ class Config:
     cpu_kv_cache_bytes: int = 0
     cpu_kv_cache_max_inflight_transfers: int = 2
     cpu_kv_cache_max_inflight_bytes: int | None = None
+    cpu_kv_cache_max_restore_output_tokens: int = 64
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -61,6 +63,14 @@ class Config:
         if self.prefix_coalescing_min_saved_tokens < 0:
             raise ValueError(
                 "prefix_coalescing_min_saved_tokens must be non-negative"
+            )
+        if self.prefix_coalescing_max_output_tokens < 0:
+            raise ValueError(
+                "prefix_coalescing_max_output_tokens must be non-negative"
+            )
+        if self.cpu_kv_cache_max_restore_output_tokens < 0:
+            raise ValueError(
+                "cpu_kv_cache_max_restore_output_tokens must be non-negative"
             )
         if self.max_num_prefill_tokens is None:
             self.max_num_prefill_tokens = self.max_num_batched_tokens

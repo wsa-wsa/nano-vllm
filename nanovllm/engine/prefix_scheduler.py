@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from itertools import count
 
 from nanovllm.engine.prefix_block_manager import PrefixBlockManager
@@ -42,7 +43,13 @@ class PrefixScheduler(Scheduler):
         super().__init__(config)
         self.block_manager.pinned_kv_pool = pinned_kv_pool
         self.materialization_policy = (
-            materialization_policy or KVMaterializationPolicy()
+            materialization_policy or KVMaterializationPolicy(
+                max_restore_output_tokens=getattr(
+                    config,
+                    "cpu_kv_cache_max_restore_output_tokens",
+                    64,
+                )
+            )
             if pinned_kv_pool is not None
             else None
         )
@@ -65,6 +72,11 @@ class PrefixScheduler(Scheduler):
                 "prefix_coalescing_min_saved_tokens",
                 0,
             ),
+        )
+        self._coalescing_max_output_tokens = getattr(
+            config,
+            "prefix_coalescing_max_output_tokens",
+            64,
         )
         self._single_slot_resume_turn = False
 
@@ -121,7 +133,7 @@ class PrefixScheduler(Scheduler):
                 continue
             cost = self.block_manager.sequence_materialization_cost(seq)
             if cost is not None:
-                restore_bytes, recompute_tokens, _, needs_readonly = cost
+                restore_bytes, recompute_tokens, _, needs_readonly, _ = cost
             else:
                 restore_bytes, recompute_tokens, needs_readonly = (
                     (
@@ -433,6 +445,14 @@ class PrefixScheduler(Scheduler):
             for seq in self.waiting
             if not seq.block_table and seq.seq_id not in primary_ids
         )
+        costs = {
+            seq.seq_id: cost
+            for seq in primary + secondary
+            if (
+                cost := self.block_manager.sequence_materialization_cost(seq)
+            ) is not None
+        }
+        reuse_counts = Counter(cost[4] for cost in costs.values())
         try:
             for seq in primary + secondary:
                 if (
@@ -441,7 +461,7 @@ class PrefixScheduler(Scheduler):
                     and not pending_at_start
                 ):
                     continue
-                cost = self.block_manager.sequence_materialization_cost(seq)
+                cost = costs.get(seq.seq_id)
                 if cost is None:
                     continue
                 (
@@ -449,9 +469,13 @@ class PrefixScheduler(Scheduler):
                     recompute_tokens,
                     active_h2d,
                     needs_readonly,
+                    entry_id,
                 ) = cost
+                if joined_action is not None and joined_action.entry_id == entry_id:
+                    active_h2d = True
                 if seq.seq_id not in primary_ids and not active_h2d:
                     continue
+                reuse_count = reuse_counts.get(entry_id, 1)
                 preferred = None
                 if not active_h2d:
                     preferred = policy.choose(
@@ -459,6 +483,8 @@ class PrefixScheduler(Scheduler):
                             restore_bytes,
                             recompute_tokens,
                             needs_readonly_query=needs_readonly,
+                            reuse_count=reuse_count,
+                            output_tokens=seq.max_tokens,
                         )
                     )
                     if preferred.kind is MaterializationKind.RECOMPUTE:
@@ -485,6 +511,8 @@ class PrefixScheduler(Scheduler):
                                 recompute_tokens,
                                 join_admissible=True,
                                 needs_readonly_query=needs_readonly,
+                                reuse_count=reuse_count,
+                                output_tokens=seq.max_tokens,
                             )
                         )
                     decisions.append((seq.seq_id, decision))
@@ -514,6 +542,8 @@ class PrefixScheduler(Scheduler):
                             and self.block_manager.has_pending_transfers()
                         ),
                         needs_readonly_query=needs_readonly,
+                        reuse_count=reuse_count,
+                        output_tokens=seq.max_tokens,
                     )
                 )
                 decisions.append((seq.seq_id, decision))
@@ -592,10 +622,16 @@ class PrefixScheduler(Scheduler):
         phase: BatchPhase,
         plans: list[ScheduledSequence],
     ) -> SchedulerBatch:
-        actions = tuple(
-            action
-            for plan in plans
-            if (action := self.block_manager.pending_cow(plan.sequence)) is not None
+        actions = (
+            ()
+            if phase is BatchPhase.DECODE
+            else tuple(
+                action
+                for plan in plans
+                if (
+                    action := self.block_manager.pending_cow(plan.sequence)
+                ) is not None
+            )
         )
         targets = []
         query_row = 0
@@ -635,6 +671,25 @@ class PrefixScheduler(Scheduler):
                 plan.valid_block_ids
             ):
                 raise RuntimeError("Sequence block table changed during execution")
+
+        if batch.phase is BatchPhase.DECODE:
+            if batch.cow_actions:
+                raise RuntimeError("Decode batches cannot carry COW transactions")
+            sample_by_sequence = dict(result.samples)
+            rotate_scheduled = len(batch.sequences) < len(self.running)
+            finished: list[Sequence] = []
+            for plan in batch.sequences:
+                seq = plan.sequence
+                seq.num_cached_tokens = plan.cached_tokens_after
+                seq.num_scheduled_tokens = 0
+                if self.finish_token(seq, sample_by_sequence[seq.seq_id]):
+                    finished.append(seq)
+                elif rotate_scheduled:
+                    self.running.remove(seq)
+                    self.running.append(seq)
+            del self._inflight[batch.batch_id]
+            return finished
+
         for action in batch.cow_actions:
             self.block_manager.validate_cow(action)
 
@@ -734,6 +789,20 @@ class PrefixScheduler(Scheduler):
                 == (phase is BatchPhase.FRESH_PREFILL)
             )
         )
+        prefix_width = self.prefix_coalescer.min_prefix_tokens
+        if not prefix_width:
+            return phase_candidates[:max_admissions]
+        buckets = set()
+        for seq in phase_candidates:
+            if seq.num_prompt_tokens < prefix_width:
+                continue
+            bucket = tuple(seq.token_ids[:prefix_width])
+            if bucket in buckets:
+                break
+            buckets.add(bucket)
+        else:
+            return phase_candidates[:max_admissions]
+
         views = {
             seq.seq_id: self._prefix_request(seq) for seq in phase_candidates
         }
@@ -763,14 +832,18 @@ class PrefixScheduler(Scheduler):
         return tuple(by_id[item.request_id] for item in ordered)
 
     def _prefix_request(self, seq: Sequence) -> PrefixRequest:
+        cached_tokens = self.block_manager.cached_prefix_tokens(
+            seq.prompt_token_ids,
+            touch=False,
+        )
+        output_limit = self._coalescing_max_output_tokens
+        if output_limit and seq.max_tokens > output_limit:
+            cached_tokens = seq.num_prompt_tokens
         return PrefixRequest(
             request_id=seq.seq_id,
             namespace=self.block_manager.default_namespace,
             prompt_token_ids=tuple(seq.prompt_token_ids),
-            cached_tokens=self.block_manager.cached_prefix_tokens(
-                seq.prompt_token_ids,
-                touch=False,
-            ),
+            cached_tokens=cached_tokens,
         )
 
     def preempt(self, seq: Sequence):

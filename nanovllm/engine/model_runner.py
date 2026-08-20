@@ -427,6 +427,8 @@ class ModelRunner:
         positions = []
         slot_mapping = []
         valid_tables = []
+        implicit_sample_rows = []
+        query_row = 0
         for plan in batch.sequences:
             query_end = plan.query_start + plan.query_token_count
             query_tokens = plan.sequence[plan.query_start:query_end]
@@ -436,13 +438,24 @@ class ModelRunner:
             positions.extend(range(plan.query_start, query_end))
             slot_mapping.extend(plan.slot_mapping)
             valid_tables.append(plan.valid_block_ids)
+            if paged:
+                implicit_sample_rows.extend(
+                    range(query_row, query_row + plan.query_token_count)
+                )
+            else:
+                implicit_sample_rows.append(
+                    query_row + plan.query_token_count - 1
+                )
+            query_row += plan.query_token_count
 
         input_ids = self._to_cuda(input_ids, torch.int64)
         positions = self._to_cuda(positions, torch.int64)
         slot_mapping = self._to_cuda(slot_mapping, torch.int32)
-        sample_indices = self._to_cuda(
-            [target.query_row for target in batch.sample_targets],
-            torch.int64,
+        sample_rows = [target.query_row for target in batch.sample_targets]
+        sample_indices = (
+            None
+            if sample_rows == implicit_sample_rows
+            else self._to_cuda(sample_rows, torch.int64)
         )
         if paged:
             context_lens = self._to_cuda(
@@ -477,6 +490,39 @@ class ModelRunner:
             None,
             self.stage_block_tables(valid_tables) if has_paged_context else None,
             sample_indices,
+        )
+        return input_ids, positions
+
+    def _prepare_decode_batch(self, batch: SchedulerBatch):
+        """Stage the one-token Decode shape without the generic span builder."""
+
+        plans = batch.sequences
+        input_ids = self._to_cuda(
+            [plan.sequence.last_token for plan in plans], torch.int64
+        )
+        positions = self._to_cuda(
+            [plan.query_start for plan in plans], torch.int64
+        )
+        slot_mapping = self._to_cuda(
+            [plan.slot_mapping[0] for plan in plans], torch.int32
+        )
+        context_lens = self._to_cuda(
+            [plan.cached_tokens_after for plan in plans], torch.int32
+        )
+        sample_rows = [target.query_row for target in batch.sample_targets]
+        sample_indices = (
+            None
+            if sample_rows == list(range(len(plans)))
+            else self._to_cuda(sample_rows, torch.int64)
+        )
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=self.stage_block_tables(
+                [plan.valid_block_ids for plan in plans]
+            ),
+            sample_indices=sample_indices,
         )
         return input_ids, positions
 
@@ -546,10 +592,13 @@ class ModelRunner:
             use_paged_single_query = all(
                 plan.query_token_count == 1 for plan in batch.sequences
             )
-            input_ids, positions = self._prepare_scheduled(
-                batch,
-                paged=not batch.is_prefill or use_paged_single_query,
-            )
+            if not batch.is_prefill:
+                input_ids, positions = self._prepare_decode_batch(batch)
+            else:
+                input_ids, positions = self._prepare_scheduled(
+                    batch,
+                    paged=use_paged_single_query,
+                )
             temperatures = (
                 self.prepare_scheduled_sample(batch)
                 if self.rank == 0 and batch.sample_targets
