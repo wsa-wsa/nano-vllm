@@ -142,6 +142,28 @@ class ThroughputBenchmarkTest(unittest.TestCase):
                             expected_samples,
                         )
 
+        comparison = json.loads(
+            (
+                BENCHMARKS
+                / "results"
+                / "tier_restore_batch_rtx4060_20260820.json"
+            ).read_text()
+        )
+        self.assertEqual(comparison["schema_version"], 1)
+        self.assertTrue(comparison["all_outputs_match"])
+        self.assertEqual(len(comparison["workloads"]), 4)
+        for result in comparison["workloads"].values():
+            self.assertTrue(result["outputs_match"])
+            for version in ("baseline", "candidate"):
+                expected_samples = (
+                    comparison["method"]["process_order"].count(version)
+                    * comparison["method"]["repeats_per_process"]
+                )
+                self.assertEqual(
+                    len(result[version]["request_throughput_req_s"]["samples"]),
+                    expected_samples,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
