@@ -217,39 +217,6 @@ forced Restore and 393.5 for forced Recompute, or 99.88% of the best fixed
 route. The shorter cases remain 8.5%, 5.0%, 1.8%, and (fanout 2) 9.7% below
 their best fixed medians, so the policy is close but not uniformly optimal.
 
-#### Exact-Prompt Tier fast path
-
-When a CPU-tier entry covers the complete Prompt, the producer's final logits
-are now retained in a pageable-CPU, hard-bounded LRU. After H2D materialization,
-the follower reuses those logits and runs the normal sampler instead of
-executing a redundant read-only Transformer pass. The cache is bounded by the
-number of pinned-tier slots; partial-page COW is still committed before the
-fast path. Its pageable logits storage is additional to, rather than charged
-against, `cpu_kv_cache_bytes`; the bound is `slots * vocab_size * logit dtype`.
-Prompts with an uncached suffix are deliberately ineligible.
-
-The table below compares the current code with commit `29edeb4` using the same
-fresh-process rotation, one warmup and 5 repeats per process (15 samples per
-mode). Each wave contains 8 identical 256-token Prompts and starts CPU-only.
-
-| Output / route | Before req/s | After req/s | Before / after TTFT P50 | Result |
-|---|---:|---:|---:|---:|
-| 1 token, Adaptive Restore | 517.2 | 1279.1 | 15.47 / 6.25 ms | **+147.3% req/s** |
-| 1 token, Forced Restore | 505.2 | 1495.3 | 15.83 / 5.35 ms | **+196.0% req/s** |
-| 1 token, Forced Recompute | 37.4 | 36.2 | 214.08 / 220.70 ms | -3.0%; unaffected path/noise |
-| 128 tokens, Adaptive Recompute | 4.406 | 4.353 | 233.96 / 237.79 ms | -1.2%; no proven throughput gain |
-| 128 tokens, Forced Restore | 5.073 | 4.991 | 15.42 / 6.61 ms | TTFT -57.2%, req/s -1.6% |
-
-For the 128-token workload, Decode dominates: Adaptive correctly chooses
-Recompute and output throughput is 564.0 before versus 557.1 tok/s after;
-TPOT is 12.45 versus 12.59 ms. Thus this optimization proves a large short-
-response/TTFT gain, not a long-output throughput gain. In the existing
-prefix-plus-suffix fanout probe, throughput remained within roughly 1%, also
-as expected. Graph and Eager single-follower ABBA runs both choose Restore for
-the exact Prompt: 4.83 and 4.79 ms Adaptive TTFT respectively, versus 36.11
-and 42.65 ms for Forced Recompute. All compared routes produced identical
-Greedy output hashes.
-
 Raw request-level samples, fixed token IDs, hashes, peak memory, D2H/H2D
 counts, bytes, synchronized time, decisions, and P50/P95 aggregates are stored
 in [optimized Prefix JSON](benchmarks/results/cache_throughput_optimized_rtx4060_20260820.json),
@@ -257,11 +224,7 @@ in [optimized Prefix JSON](benchmarks/results/cache_throughput_optimized_rtx4060
 [optimized Tier Graph JSON](benchmarks/results/tier_throughput_optimized_rtx4060_20260820.json),
 [pre-optimization Tier long-output JSON](benchmarks/results/tier_throughput_before_optimization_long_rtx4060_20260820.json),
 [Tier Eager JSON](benchmarks/results/tier_throughput_eager_rtx4060_20260820.json),
-[Tier Eager single-request JSON](benchmarks/results/tier_throughput_eager_single_rtx4060_20260820.json),
-[exact-Prompt pre-optimization throughput JSON](benchmarks/results/tier_exact_throughput_before_logits_rtx4060_20260820.json),
-[exact-Prompt optimized throughput JSON](benchmarks/results/tier_exact_throughput_optimized_rtx4060_20260820.json),
-[exact-Prompt Graph latency JSON](benchmarks/results/tier_exact_prompt_optimized_graph_rtx4060_20260820.json),
-and [exact-Prompt Eager latency JSON](benchmarks/results/tier_exact_prompt_optimized_eager_rtx4060_20260820.json).
+and [Tier Eager single-request JSON](benchmarks/results/tier_throughput_eager_single_rtx4060_20260820.json).
 The 4K sweep uses fanout 4: 4K x 8/16 needs 136/272 logical pages before
 Decode, beyond the 134-page upstream fixture. Results are local relative
 measurements and should not be extrapolated to another model, GPU, or power
@@ -269,7 +232,7 @@ state.
 
 ### Regression coverage
 
-`python -m unittest discover -v tests` runs 169 tests. The performance workloads
+`python -m unittest discover -v tests` runs 167 tests. The performance workloads
 cover shared-prefix coalescing, no-share fallback, partial-page COW, D2H/H2D,
 Graph/Eager execution, lifecycle cost, and adaptive materialization. The
 correctness suite additionally covers generation reuse, stale completions,
