@@ -42,23 +42,30 @@ class TierWorkload:
     prefix_tokens: int
     fanout: int
     output_tokens: int
+    suffix_tokens: int = 1
 
     @property
     def key(self) -> str:
-        return (
+        key = (
             f"{self.name}:prefix={self.prefix_tokens}:fanout={self.fanout}:"
             f"output={self.output_tokens}"
         )
+        return key if self.suffix_tokens == 1 else f"{key}:suffix={self.suffix_tokens}"
 
     @classmethod
     def parse(cls, value: str) -> "TierWorkload":
         parts = value.split(":")
-        if len(parts) != 4:
-            raise ValueError("workload must be name:prefix:fanout:output")
+        if len(parts) not in (4, 5):
+            raise ValueError(
+                "workload must be name:prefix:fanout:output[:suffix]"
+            )
         return cls(parts[0], *(int(item) for item in parts[1:]))
 
     def encode(self) -> str:
-        return f"{self.name}:{self.prefix_tokens}:{self.fanout}:{self.output_tokens}"
+        return (
+            f"{self.name}:{self.prefix_tokens}:{self.fanout}:"
+            f"{self.output_tokens}:{self.suffix_tokens}"
+        )
 
 
 CORE_WORKLOADS = (
@@ -77,7 +84,10 @@ def _tokens(workload: TierWorkload, _round_id: int) -> tuple[list[int], list[lis
     )
     body = [872, 198, 9707, 0] * ((workload.prefix_tokens + 3) // 4)
     prefix = [salt] + body[:workload.prefix_tokens - 1]
-    followers = [prefix + [100 + index % 8] for index in range(workload.fanout)]
+    followers = [
+        prefix + [100 + (index + offset) % 8 for offset in range(workload.suffix_tokens)]
+        for index in range(workload.fanout)
+    ]
     return prefix, followers
 
 
@@ -106,9 +116,15 @@ def child(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None
     llm = None
     active: dict | None = None
     try:
-        maximum_tokens = max(item.prefix_tokens + item.output_tokens + 1 for item in workloads)
+        maximum_tokens = max(
+            item.prefix_tokens + item.suffix_tokens + item.output_tokens
+            for item in workloads
+        )
         maximum_fanout = max(item.fanout for item in workloads)
-        maximum_budget = max(item.fanout * (item.prefix_tokens + 1) for item in workloads)
+        maximum_budget = max(
+            item.fanout * (item.prefix_tokens + item.suffix_tokens)
+            for item in workloads
+        )
         llm = LLM(
             args.model,
             enforce_eager=args.eager,
@@ -576,7 +592,11 @@ def parse_args() -> tuple[argparse.Namespace, tuple[TierWorkload, ...]]:
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--current-commit", default="HEAD")
     parser.add_argument("--output-json")
-    parser.add_argument("--workload", action="append", help="name:prefix:fanout:output")
+    parser.add_argument(
+        "--workload",
+        action="append",
+        help="name:prefix:fanout:output[:suffix] (suffix defaults to 1)",
+    )
     args = parser.parse_args()
     workloads = tuple(TierWorkload.parse(item) for item in args.workload) if args.workload else CORE_WORKLOADS
     if not Path(args.model).is_dir():
@@ -586,7 +606,10 @@ def parse_args() -> tuple[argparse.Namespace, tuple[TierWorkload, ...]]:
     if args.cpu_kv_cache_mib <= 0 or args.max_inflight_transfers <= 0:
         parser.error("CPU tier capacity and transfer limit must be positive")
     if any(
-        item.prefix_tokens < 1 or item.fanout < 1 or item.output_tokens < 1
+        item.prefix_tokens < 1
+        or item.fanout < 1
+        or item.output_tokens < 1
+        or item.suffix_tokens < 0
         for item in workloads
     ):
         parser.error("invalid workload")
