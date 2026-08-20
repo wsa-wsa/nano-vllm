@@ -66,11 +66,15 @@ def install_dynamic_distributed_port() -> int:
     return port
 
 
-def child_environment() -> dict[str, str]:
+def child_environment(source_root: str | Path | None = None) -> dict[str, str]:
     environment = dict(os.environ)
     environment.update({
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONPATH": str(
+            Path(source_root).resolve()
+            if source_root is not None
+            else Path(__file__).resolve().parents[1]
+        ),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
     })
