@@ -29,14 +29,12 @@ class PrefixCoalescer:
         self.min_prefix_tokens = min_prefix_tokens
         self.min_saved_tokens = min_saved_tokens
         self._deferrals: dict[Hashable, FollowerDeferral] = {}
-        self._published_tokens: dict[Hashable, int] = {}
 
     def discard(self, request_id: Hashable) -> None:
         self._deferrals.pop(request_id, None)
         for follower_id, item in tuple(self._deferrals.items()):
             if item.producer_id == request_id:
                 del self._deferrals[follower_id]
-        self._published_tokens.pop(request_id, None)
 
     def plan_admissions(
         self,
@@ -98,17 +96,7 @@ class PrefixCoalescer:
             item for item in candidates if item.request_id not in targets
         )
 
-    def chunk_limit(
-        self, request_id: Hashable, computed_tokens: int, default_limit: int
-    ) -> int:
-        target = self.producer_targets.get(request_id, 0)
-        return max(default_limit, target - computed_tokens)
-
     def mark_published(self, producer_id: Hashable, published_tokens: int) -> None:
-        previous = self._published_tokens.get(producer_id, 0)
-        if published_tokens < previous:
-            raise ValueError("a producer publication frontier cannot move backward")
-        self._published_tokens[producer_id] = published_tokens
         for follower_id, item in tuple(self._deferrals.items()):
             if (
                 item.producer_id == producer_id

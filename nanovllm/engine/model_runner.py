@@ -434,7 +434,7 @@ class ModelRunner:
 
             completed_copy_ids = self._copy_blocks(batch.block_copies, copy_callback) if batch.block_copies else ()
             single_token = all(item.query_token_count == 1 for item in batch.sequences)
-            use_paged_attention = single_token and not self._is_full_prefill(batch)
+            use_paged_attention = single_token and not self._is_cold_prefill(batch)
             input_ids, positions = self._prepare_inputs(batch, paged=use_paged_attention)
             sample_seqs = [batch.sequences[target.sequence_index].sequence for target in batch.sample_targets]
             temperatures = self.prepare_sample(sample_seqs) if self.rank == 0 and sample_seqs else None
@@ -452,7 +452,7 @@ class ModelRunner:
             reset_context()
 
     @classmethod
-    def _is_full_prefill(cls, batch: ScheduleBatch) -> bool:
+    def _is_cold_prefill(cls, batch: ScheduleBatch) -> bool:
         if batch.phase is not BatchPhase.FRESH_PREFILL or batch.block_copies:
             return False
         if not cls._samples_all_sequences(batch):

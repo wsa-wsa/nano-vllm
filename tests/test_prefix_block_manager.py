@@ -128,6 +128,27 @@ class PrefixBlockManagerTests(unittest.TestCase):
         self.assertEqual(len(manager.free_block_ids), 2)
         self.assertTrue(assert_manager_invariants(manager, (chain,)))
 
+    def test_repeated_hits_keep_lru_heap_bounded(self):
+        manager = PrefixBlockManager(2, BLOCK_SIZE)
+        cold = sequence([1, 2, 3, 4])
+        hot = sequence([5, 6, 7, 8])
+        for item in (cold, hot):
+            allocate(manager, item)
+            publish(manager, item, BLOCK_SIZE)
+            manager.deallocate(item)
+
+        for _ in range(100):
+            self.assertEqual(
+                manager.match_prefix(hot.prompt_token_ids, touch=True),
+                BLOCK_SIZE,
+            )
+
+        tree = manager._prefix_tree
+        self.assertLessEqual(len(tree._lru_heap), 2 * len(tree._nodes))
+        self.assertEqual(manager.evict_cached_blocks(1), 1)
+        self.assertEqual(manager.match_prefix(cold.prompt_token_ids), 0)
+        self.assertEqual(manager.match_prefix(hot.prompt_token_ids), BLOCK_SIZE)
+
 
 if __name__ == "__main__":
     unittest.main()

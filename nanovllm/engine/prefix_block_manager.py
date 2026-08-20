@@ -183,10 +183,18 @@ class _PrefixTree:
     def _touch(self, node: _TreeNode) -> None:
         self._clock += 1
         node.last_access = self._clock
-        self._push_lru(node)
+        if not node.children:
+            self._push_lru(node)
 
     def _push_lru(self, node: _TreeNode) -> None:
         heapq.heappush(self._lru_heap, (node.last_access, node.identity, node))
+        if len(self._lru_heap) > 2 * len(self._nodes):
+            self._lru_heap = [
+                (item.last_access, item.identity, item)
+                for item in self._nodes.values()
+                if not item.children
+            ]
+            heapq.heapify(self._lru_heap)
 
     def _is_live(
         self,

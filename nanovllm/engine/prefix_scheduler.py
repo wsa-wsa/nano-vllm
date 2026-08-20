@@ -167,10 +167,7 @@ class PrefixScheduler(Scheduler):
                 if uncached_tokens == 0:
                     query_count = 1
                 else:
-                    default_limit = min(uncached_tokens, remaining)
-                    minimum_chunk = max(1, default_limit)
-                    priority_limit = self.prefix_coalescer.chunk_limit(seq.seq_id, cached_for_query, minimum_chunk)
-                    query_count = min(uncached_tokens, remaining, priority_limit)
+                    query_count = min(uncached_tokens, remaining)
                 if uncached_tokens > remaining and plans:
                     provisional.pop()
                     if allocated_now:
@@ -377,11 +374,10 @@ class PrefixScheduler(Scheduler):
             seq.num_scheduled_tokens = 0
             self.prefix_coalescer.discard(seq.seq_id)
 
-    def _require_inflight(self, batch: ScheduleBatch) -> ScheduleBatch:
+    def _require_inflight(self, batch: ScheduleBatch) -> None:
         state = self._inflight.get(batch.batch_id)
         if state is not batch:
             raise RuntimeError("batch is not the current scheduler transaction")
-        return state
 
     def _check_budget(self, output: SchedulerOutput) -> None:
         if output.num_query_tokens > self.max_num_batched_tokens:
