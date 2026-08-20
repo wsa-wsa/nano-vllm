@@ -1,4 +1,3 @@
-from collections import OrderedDict
 from types import SimpleNamespace
 import unittest
 
@@ -280,56 +279,6 @@ class PrefixCacheRegressionTests(unittest.TestCase):
         runner._prepare_scheduled(sparse, paged=True)
         self.assertEqual(get_context().sample_indices.numel(), 0)
         reset_context()
-
-    def test_tier_logits_hit_skips_readonly_model_and_commits_cow(self):
-        seq = sequence([1, 2, 3, 4])
-        seq.block_table[:] = [1]
-        plan = ScheduledSequence.from_sequence(
-            seq,
-            block_size=BLOCK_SIZE,
-            query_start=3,
-            query_token_count=1,
-            write_kv=False,
-        )
-        cow = COWAction(7, seq.seq_id, 0, 0, 1, 3, 1, 1)
-        batch = SchedulerBatch(
-            9,
-            BatchPhase.FRESH_PREFILL,
-            (plan,),
-            (cow,),
-            (SampleTarget(0, 0),),
-        )
-        runner = ModelRunner.__new__(ModelRunner)
-        key = tuple(seq.prompt_token_ids)
-        runner._prefix_logits_cache = OrderedDict({
-            key: torch.tensor([0.1, 2.0, 0.5])
-        })
-        runner.kv_cache = torch.empty(0)
-        runner.sampler = lambda logits, _temperatures: logits.argmax(dim=-1)
-        runner.prepare_scheduled_sample = lambda _batch: torch.ones(1)
-        runner.execute_cow_actions = lambda actions, _adapter: tuple(
-            action.transaction_id for action in actions
-        )
-        runner.run_model = lambda *_args: (_ for _ in ()).throw(
-            AssertionError("cached Prompt executed a readonly model forward")
-        )
-
-        result = runner.run_batch(batch)
-
-        self.assertEqual(result.samples, ((seq.seq_id, 1),))
-        self.assertEqual(result.completed_cow_transaction_ids, (7,))
-
-    def test_tier_logits_cache_has_a_hard_lru_bound(self):
-        runner = ModelRunner.__new__(ModelRunner)
-        runner._prefix_logits_cache = OrderedDict()
-        runner._prefix_logits_cache_limit = 2
-        seqs = [sequence([index, index + 10]) for index in range(3)]
-        for index, seq in enumerate(seqs):
-            runner._store_prefix_logits(seq, torch.tensor([float(index)]))
-        self.assertEqual(
-            tuple(runner._prefix_logits_cache),
-            tuple(tuple(seq.prompt_token_ids) for seq in seqs[1:]),
-        )
 
     def test_generation_invalidates_evicted_prefix(self):
         manager = PrefixBlockManager(1, BLOCK_SIZE)

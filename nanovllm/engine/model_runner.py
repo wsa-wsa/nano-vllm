@@ -1,5 +1,4 @@
 import pickle
-from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -164,10 +163,6 @@ class ModelRunner:
         self.pinned_kv_pool = None
         self._kv_transfer_stream = None
         self._pending_kv_transfers: dict[int, _PendingKVTransfer] = {}
-        self._prefix_logits_cache: OrderedDict[
-            tuple[int, ...], torch.Tensor
-        ] = OrderedDict()
-        self._prefix_logits_cache_limit = 0
         capacity = self.config.cpu_kv_cache_bytes
         if not capacity:
             return
@@ -186,7 +181,6 @@ class ModelRunner:
         stream = torch.cuda.Stream(device=self.kv_cache.device)
         self.pinned_kv_pool = pool
         self._kv_transfer_stream = stream
-        self._prefix_logits_cache_limit = pool.num_slots
 
     @staticmethod
     def _new_kv_transfer_event() -> torch.cuda.Event:
@@ -562,21 +556,6 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def _store_prefix_logits(
-        self,
-        sequence: Sequence,
-        logits: torch.Tensor,
-    ) -> None:
-        cache = getattr(self, "_prefix_logits_cache", None)
-        limit = getattr(self, "_prefix_logits_cache_limit", 0)
-        if cache is None or not limit:
-            return
-        key = tuple(sequence.prompt_token_ids)
-        cache[key] = logits.detach().to("cpu", copy=True)
-        cache.move_to_end(key)
-        while len(cache) > limit:
-            cache.popitem(last=False)
-
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self._prepare_scheduled(
             self._legacy_batch(seqs, is_prefill),
@@ -584,14 +563,6 @@ class ModelRunner:
         )
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
-        if is_prefill and logits is not None:
-            for seq, row in zip(seqs, logits):
-                if (
-                    seq.num_tokens == seq.num_prompt_tokens
-                    and seq.num_cached_tokens + seq.num_scheduled_tokens
-                    == seq.num_prompt_tokens
-                ):
-                    self._store_prefix_logits(seq, row)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
@@ -605,9 +576,6 @@ class ModelRunner:
         """Execute an explicit homogeneous batch without changing Legacy run."""
 
         try:
-            cached = self._run_cached_prefix_batch(batch, copy_adapter)
-            if cached is not None:
-                return cached
             if self._can_use_legacy_prefill_fast_path(batch):
                 sequences = [plan.sequence for plan in batch.sequences]
                 token_ids = self.run(sequences, True)
@@ -641,15 +609,6 @@ class ModelRunner:
                 positions,
                 batch.is_prefill and not use_paged_single_query,
             )
-            rows = logits if logits is not None else ()
-            for target, row in zip(batch.sample_targets, rows):
-                plan = batch.sequences[target.sequence_index]
-                if (
-                    plan.write_kv
-                    and plan.cached_tokens_after == plan.sequence.num_prompt_tokens
-                    and plan.sequence.num_tokens == plan.sequence.num_prompt_tokens
-                ):
-                    self._store_prefix_logits(plan.sequence, row)
             if self.rank == 0 and batch.sample_targets:
                 token_ids = self.sampler(logits, temperatures).tolist()
                 samples = tuple(
@@ -668,51 +627,6 @@ class ModelRunner:
             )
         finally:
             reset_context()
-
-    def _run_cached_prefix_batch(
-        self,
-        batch: SchedulerBatch,
-        copy_adapter: KVBlockCopyAdapter | None,
-    ) -> RunnerOutput | None:
-        cache = getattr(self, "_prefix_logits_cache", None)
-        if (
-            not cache
-            or not batch.is_prefill
-            or len(batch.sample_targets) != len(batch.sequences)
-            or tuple(
-                target.sequence_index for target in batch.sample_targets
-            ) != tuple(range(len(batch.sequences)))
-        ):
-            return None
-        keys = []
-        for plan in batch.sequences:
-            key = tuple(plan.sequence.prompt_token_ids)
-            if not (
-                plan.query_token_count == 1
-                and not plan.write_kv
-                and plan.cached_tokens_after == plan.sequence.num_prompt_tokens
-                and plan.sequence.num_tokens == plan.sequence.num_prompt_tokens
-                and key in cache
-            ):
-                return None
-            keys.append(key)
-
-        completed = self.execute_cow_actions(batch.cow_actions, copy_adapter)
-        logits = torch.stack([cache[key] for key in keys]).to(
-            self.kv_cache.device
-        )
-        for key in keys:
-            cache.move_to_end(key)
-        temperatures = self.prepare_scheduled_sample(batch)
-        token_ids = self.sampler(logits, temperatures).tolist()
-        return RunnerOutput(
-            batch.batch_id,
-            tuple(
-                (plan.sequence_id, int(token_id))
-                for plan, token_id in zip(batch.sequences, token_ids)
-            ),
-            completed,
-        )
 
     @staticmethod
     def _can_use_legacy_prefill_fast_path(batch: SchedulerBatch) -> bool:
