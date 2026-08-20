@@ -84,8 +84,8 @@ class KVOffloadEngineIntegrationTests(unittest.TestCase):
         enqueue = next(i for i, item in enumerate(runner.log) if item[0] == "enqueue")
         mark = next(i for i, item in enumerate(runner.log) if item[0] == "mark")
         wait = runner.log.index(("poll", True))
-        self.assertLess(enqueue, mark)
-        self.assertLess(mark, wait)
+        self.assertLess(mark, enqueue)
+        self.assertLess(enqueue, wait)
         self.assertEqual(entry.gpu_lease, gpu_lease)
         self.assertIsNone(entry.cpu_lease)
         self.assertEqual(request.block_table, [])
@@ -141,15 +141,17 @@ class KVOffloadEngineIntegrationTests(unittest.TestCase):
                 self.assertEqual(manager.pinned_kv_pool.num_free_slots, 1)
                 assert_transfer_idle(self, manager, runner)
                 if fault_site == "mark":
-                    wait = runner.log.index(("poll", True))
                     abort = next(
                         i for i, item in enumerate(runner.log)
                         if item[0] == "abort"
                     )
-                    self.assertLess(wait, abort)
+                    self.assertEqual(abort, len(runner.log) - 1)
+                    self.assertFalse(
+                        any(item[0] == "enqueue" for item in runner.log)
+                    )
                 self.assertTrue(assert_manager_invariants(manager, (request,)))
 
-    def test_post_mutation_mark_failure_finalizes_consumed_completion(self):
+    def test_post_mutation_mark_failure_rolls_back_before_copy(self):
         engine, runner, entry, request = pressure_engine()
         manager = engine.scheduler.block_manager
         original_mark = manager.mark_transfer_submitted
@@ -175,9 +177,8 @@ class KVOffloadEngineIntegrationTests(unittest.TestCase):
 
         abort.assert_not_called()
         self.assertIsNone(entry.active_transfer_id)
-        self.assertIsNone(entry.gpu_lease)
-        self.assertIsNotNone(entry.cpu_lease)
-        self.assertEqual(manager.pinned_kv_pool.refs(entry.cpu_lease), (1, 0))
+        self.assertIsNotNone(entry.gpu_lease)
+        self.assertIsNone(entry.cpu_lease)
         self.assertEqual(request.block_table, [])
         assert_transfer_idle(self, manager, runner)
         assert_step_progress(self, engine, request)

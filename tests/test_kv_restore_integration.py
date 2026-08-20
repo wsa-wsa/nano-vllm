@@ -75,6 +75,43 @@ class KVRestoreDisabledIntegrationTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA pinned memory is unavailable")
 class KVRestoreSchedulerIntegrationTests(unittest.TestCase):
+    def test_full_chain_uses_available_transfer_credit_as_one_batch(self):
+        target = make_scheduler(
+            blocks=4,
+            pool=pinned_pool(slots=2, transfers=2),
+        )
+        entries = cpu_entries(target, tuple(range(1, 9)))
+        requests = (
+            sequence(tuple(range(1, 10)), seq_id=101),
+            sequence(tuple(range(1, 9)) + (10,), seq_id=102),
+        )
+        for request in requests:
+            target.add(request)
+
+        output = target.schedule()
+        self.assertEqual(
+            tuple(action.entry_id for action in output.transfer_actions),
+            tuple(entry.entry_id for entry in entries),
+        )
+        self.assertEqual(
+            tuple(tuple(entry.restore_waiters) for entry in entries),
+            ((101, 102), (101, 102)),
+        )
+        for action in output.transfer_actions:
+            complete_restore(target.block_manager, action)
+
+        resumed = target.schedule()
+        self.assertEqual(resumed.transfer_actions, ())
+        self.assertEqual(len(resumed.batches[0].sequences), 2)
+        self.assertEqual(
+            tuple(plan.valid_block_ids[:2] for plan in resumed.batches[0].sequences),
+            (resumed.batches[0].sequences[0].valid_block_ids[:2],) * 2,
+        )
+        target.rollback_batch(resumed.batches[0])
+        self.assertTrue(
+            assert_manager_invariants(target.block_manager, requests)
+        )
+
     def test_cpu_only_chain_restores_one_page_at_a_time_before_allocation(self):
         target = make_scheduler(blocks=3, pool=pinned_pool(slots=2))
         entries = cpu_entries(target, tuple(range(1, 9)))

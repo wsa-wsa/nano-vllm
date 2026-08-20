@@ -281,6 +281,36 @@ class KVTransferRuntimeCudaTests(unittest.TestCase):
                 pool.unpin_after_transfer(lease)
                 pool.release_residency(lease)
 
+    def test_batched_h2d_copies_two_pages_with_one_quiescent_result(self):
+        runner = self.make_runner(slots=2, transfers=2)
+        pool = runner.pinned_kv_pool
+        leases = (pool.try_reserve(), pool.try_reserve())
+        sources = tuple(self.distinctive_page("cpu") + index for index in range(2))
+        actions = []
+        for index, (lease, source) in enumerate(zip(leases, sources)):
+            pool.page(lease).copy_(source)
+            pool.commit_reservation(lease)
+            self.assertTrue(pool.try_pin_for_transfer(lease))
+            runner.kv_cache[:, :, index].fill_(-700 - index)
+            actions.append(transfer_action(
+                200 + index,
+                KVTransferKind.H2D,
+                lease,
+                block_id=index,
+            ))
+
+        completions = runner.execute_kv_transfers(tuple(actions))
+        self.assertEqual(
+            tuple(item.action for item in completions),
+            tuple(actions),
+        )
+        self.assertTrue(all(item.succeeded for item in completions))
+        self.assertEqual(runner._pending_kv_transfers, {})
+        for index, (lease, source) in enumerate(zip(leases, sources)):
+            torch.testing.assert_close(runner.kv_cache[:, :, index], source.cuda())
+            pool.unpin_after_transfer(lease)
+            pool.release_residency(lease)
+
     @unittest.skipUnless(
         hasattr(torch.cuda, "_sleep"),
         "CUDA sleep is needed for deterministic event visibility",

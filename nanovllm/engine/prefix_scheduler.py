@@ -207,11 +207,11 @@ class PrefixScheduler(Scheduler):
         has_fresh = any(seq.num_completion_tokens == 0 for seq in self.waiting)
         restore_blocked: tuple[Sequence, ...] = ()
         if tier_enabled:
-            restore_action, restore_blocked = self._prepare_waiting_restore(
+            restore_actions, restore_blocked = self._prepare_waiting_restore(
                 fresh_only=has_fresh
             )
-            if restore_action is not None:
-                return SchedulerOutput((), (restore_action,))
+            if restore_actions:
+                return SchedulerOutput((), restore_actions)
             if self.block_manager.has_pending_transfers():
                 return SchedulerOutput(())
         batches: list[SchedulerBatch] = []
@@ -423,9 +423,9 @@ class PrefixScheduler(Scheduler):
         self,
         *,
         fresh_only: bool,
-    ) -> tuple[KVTransferAction | None, tuple[Sequence, ...]]:
-        action = None
-        joined_action = None
+    ) -> tuple[tuple[KVTransferAction, ...], tuple[Sequence, ...]]:
+        actions: tuple[KVTransferAction, ...] = ()
+        joined_actions: tuple[KVTransferAction, ...] | None = None
         blocked: list[Sequence] = []
         joined: list[Sequence] = []
         decisions: list[tuple[int, MaterializationDecision]] = []
@@ -457,7 +457,7 @@ class PrefixScheduler(Scheduler):
             for seq in primary + secondary:
                 if (
                     seq.seq_id not in primary_ids
-                    and joined_action is None
+                    and joined_actions is None
                     and not pending_at_start
                 ):
                     continue
@@ -471,7 +471,10 @@ class PrefixScheduler(Scheduler):
                     needs_readonly,
                     entry_id,
                 ) = cost
-                if joined_action is not None and joined_action.entry_id == entry_id:
+                if (
+                    joined_actions is not None
+                    and any(item.entry_id == entry_id for item in joined_actions)
+                ):
                     active_h2d = True
                 if seq.seq_id not in primary_ids and not active_h2d:
                     continue
@@ -492,9 +495,9 @@ class PrefixScheduler(Scheduler):
                         self.block_manager.choose_sequence_recompute(seq)
                         continue
                 requested, is_leader = (
-                    self.block_manager.request_sequence_restore(seq)
+                    self.block_manager.request_sequence_restores(seq)
                 )
-                if requested is not None:
+                if requested:
                     if is_leader:
                         decision = preferred
                         if (
@@ -516,17 +519,17 @@ class PrefixScheduler(Scheduler):
                             )
                         )
                     decisions.append((seq.seq_id, decision))
-                    if joined_action is not None and requested != joined_action:
+                    if joined_actions is not None and requested != joined_actions:
                         raise RuntimeError(
-                            "one schedule cannot prepare multiple KV restores"
+                            "one schedule cannot mix different KV restore runs"
                         )
-                    joined_action = requested
+                    joined_actions = requested
                     if is_leader:
-                        if action is not None:
+                        if actions:
                             raise RuntimeError(
-                                "one schedule cannot lead multiple KV restores"
+                                "one schedule cannot lead different KV restore runs"
                             )
-                        action = requested
+                        actions = requested
                     joined.append(seq)
                     continue
                 still_needs_restore = (
@@ -563,7 +566,7 @@ class PrefixScheduler(Scheduler):
             for _, decision in decisions:
                 self.block_manager.record_materialization_decision(decision)
             self.last_materialization_decisions += tuple(decisions)
-        return action, tuple(blocked)
+        return actions, tuple(blocked)
 
     def _schedule_decode(
         self,

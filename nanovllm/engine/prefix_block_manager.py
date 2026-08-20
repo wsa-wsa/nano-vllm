@@ -1082,34 +1082,84 @@ class PrefixBlockManager:
     ) -> tuple[KVTransferAction | None, bool]:
         """Restore the first CPU-resident page beyond a Sequence's GPU frontier."""
 
-        if self.pinned_kv_pool is None:
-            return None, False
-        if seq.seq_id in self._restore_recompute:
-            return None, False
-        candidate = self._sequence_restore_entry(seq)
-        if candidate is None:
-            return None, False
-        entry, matched_width, _ = candidate
-        if entry.active_transfer_id is not None:
-            if (
-                matched_width < self.block_size
-                and not self._admit_partial_restore(
-                    seq,
-                    source_reserved=True,
-                )
-            ):
-                self._choose_prefix_recompute(seq)
-                return None, False
-            return self.request_restore(entry.entry_id, seq.seq_id)
-        if self.has_pending_transfers():
-            return None, False
+        actions, is_leader = self.request_sequence_restores(
+            seq,
+            max_actions=1,
+        )
+        return (actions[0] if actions else None), is_leader
+
+    def request_sequence_restores(
+        self,
+        seq: Sequence,
+        *,
+        max_actions: int | None = None,
+    ) -> tuple[tuple[KVTransferAction, ...], bool]:
+        """Join or prepare a bounded run of full CPU-resident Prefix pages."""
+
+        first = self._sequence_restore_entry(seq)
         if (
-            matched_width < self.block_size
-            and not self._admit_partial_restore(seq)
+            self.pinned_kv_pool is None
+            or seq.seq_id in self._restore_recompute
+            or first is None
         ):
-            self._choose_prefix_recompute(seq)
-            return None, False
-        return self.request_restore(entry.entry_id, seq.seq_id)
+            return (), False
+        first_entry, first_width, _ = first
+        joining = first_entry.active_transfer_id is not None
+        if first_width < self.block_size:
+            if not joining and self.has_pending_transfers():
+                return (), False
+            admitted = self._admit_partial_restore(
+                seq,
+                source_reserved=joining,
+            )
+            if not admitted:
+                self._choose_prefix_recompute(seq)
+                return (), False
+            action, is_leader = self.request_restore(
+                first_entry.entry_id,
+                seq.seq_id,
+            )
+            return ((action,) if action is not None else ()), is_leader
+
+        pending_at_start = self.has_pending_transfers()
+        if pending_at_start and not joining:
+            return (), False
+        entry_ids, logical_tokens = self._prefix_tree.match_entries(
+            seq.prompt_token_ids,
+            self.default_namespace,
+            touch=False,
+        )
+        remaining = logical_tokens
+        found = False
+        actions: list[KVTransferAction] = []
+        try:
+            for entry_id in entry_ids:
+                entry = self._prefix_tree.entry(entry_id)
+                width = min(len(entry.block_tokens), remaining)
+                if width <= 0:
+                    break
+                remaining -= width
+                if entry_id == first_entry.entry_id:
+                    found = True
+                if not found:
+                    continue
+                if width < self.block_size or entry.gpu_lease is not None:
+                    break
+                if entry.cpu_lease is None:
+                    break
+                if joining and entry.active_transfer_id is None:
+                    break
+                action, is_leader = self.request_restore(entry_id, seq.seq_id)
+                if action is None or is_leader == joining:
+                    break
+                actions.append(action)
+                if max_actions is not None and len(actions) >= max_actions:
+                    break
+        except BaseException:
+            for action in reversed(actions):
+                self.cancel_restore_waiter(action.entry_id, seq.seq_id)
+            raise
+        return tuple(actions), bool(actions) and not joining
 
     def sequence_needs_restore(self, seq: Sequence) -> bool:
         return (

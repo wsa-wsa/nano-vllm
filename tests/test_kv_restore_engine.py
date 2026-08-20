@@ -52,6 +52,108 @@ def assert_fake_completion(test, engine, request):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA pinned memory is unavailable")
 class KVRestoreEngineIntegrationTests(unittest.TestCase):
+    def test_full_page_batch_copies_once_and_converges_after_mark_failure(self):
+        for fail_second_mark in (False, True):
+            with self.subTest(fail_second_mark=fail_second_mark):
+                host = pinned_pool(slots=2, transfers=2)
+                target = make_scheduler(blocks=3, pool=host)
+                _, entries = publish_entry_chain(target, tuple(range(1, 9)))
+                move_entries_to_cpu(target.block_manager, entries)
+                request = sequence(tuple(range(1, 10)))
+                target.add(request)
+                runner = FakeTransferRunner(host)
+                engine = make_engine(target, runner)
+                manager = target.block_manager
+                original_mark = manager.mark_transfer_submitted
+                mark_count = 0
+
+                def mark(action):
+                    nonlocal mark_count
+                    mark_count += 1
+                    if fail_second_mark and mark_count == 2:
+                        raise RuntimeError("injected second mark failure")
+                    original_mark(action)
+
+                context = (
+                    patch.object(manager, "mark_transfer_submitted", side_effect=mark)
+                    if fail_second_mark
+                    else nullcontext()
+                )
+                if fail_second_mark:
+                    with context, self.assertRaisesRegex(RuntimeError, "second mark"):
+                        engine._prefix_step()
+                    self.assertTrue(all(entry.gpu_lease is None for entry in entries))
+                    self.assertEqual(manager._pending_transfers, {})
+                    assert_fake_completion(self, engine, request)
+                else:
+                    with context:
+                        assert_fake_completion(self, engine, request)
+
+                execute_calls = [item for item in runner.log if item[0] == "execute"]
+                self.assertEqual(len(execute_calls), 1)
+                self.assertEqual(len(execute_calls[0][1]), 2)
+                assert_transfer_idle(self, manager, runner)
+                self.assertTrue(assert_manager_invariants(manager, (request,)))
+
+    def test_full_page_batch_copy_failure_aborts_every_prepared_page(self):
+        host = pinned_pool(slots=2, transfers=2)
+        target = make_scheduler(blocks=3, pool=host)
+        _, entries = publish_entry_chain(target, tuple(range(1, 9)))
+        move_entries_to_cpu(target.block_manager, entries)
+        request = sequence(tuple(range(1, 10)))
+        target.add(request)
+        runner = FakeTransferRunner(host)
+        runner.enqueue_error = RuntimeError("injected batch copy failure")
+        engine = make_engine(target, runner)
+
+        with self.assertRaisesRegex(RuntimeError, "batch copy failure"):
+            engine._prefix_step()
+
+        self.assertTrue(all(entry.gpu_lease is None for entry in entries))
+        self.assertTrue(all(entry.restore_waiters == {} for entry in entries))
+        assert_transfer_idle(self, target.block_manager, runner)
+        self.assertTrue(assert_manager_invariants(target.block_manager, (request,)))
+        assert_fake_completion(self, engine, request)
+
+    def test_batch_post_mutation_mark_failure_rolls_back_before_copy(self):
+        host = pinned_pool(slots=2, transfers=2)
+        target = make_scheduler(blocks=3, pool=host)
+        _, entries = publish_entry_chain(target, tuple(range(1, 9)))
+        move_entries_to_cpu(target.block_manager, entries)
+        request = sequence(tuple(range(1, 10)))
+        target.add(request)
+        runner = FakeTransferRunner(host)
+        engine = make_engine(target, runner)
+        manager = target.block_manager
+        original_mark = manager.mark_transfer_submitted
+        mark_count = 0
+
+        def mark_then_fail_second(action):
+            nonlocal mark_count
+            mark_count += 1
+            original_mark(action)
+            if mark_count == 2:
+                raise RuntimeError("injected post-batch-mark failure")
+
+        with (
+            patch.object(
+                manager,
+                "mark_transfer_submitted",
+                side_effect=mark_then_fail_second,
+            ),
+            self.assertRaisesRegex(RuntimeError, "post-batch-mark"),
+        ):
+            engine._prefix_step()
+
+        self.assertTrue(all(entry.gpu_lease is None for entry in entries))
+        self.assertTrue(all(entry.restore_waiters == {} for entry in entries))
+        assert_transfer_idle(self, manager, runner)
+        assert_fake_completion(self, engine, request)
+        self.assertEqual(
+            sum(item[0] == "execute" for item in runner.log),
+            1,
+        )
+
     def test_action_waits_for_completion_before_table_or_attention_visibility(self):
         engine, runner, entry, request = restore_engine()
         manager = engine.scheduler.block_manager
@@ -121,7 +223,7 @@ class KVRestoreEngineIntegrationTests(unittest.TestCase):
                 assert_fake_completion(self, engine, request)
                 assert_transfer_idle(self, manager, runner)
 
-    def test_post_mutation_mark_failure_keeps_ready_claim_for_retry(self):
+    def test_post_mutation_mark_failure_rolls_back_before_restore_copy(self):
         engine, runner, entry, request = restore_engine()
         manager = engine.scheduler.block_manager
         original_mark = manager.mark_transfer_submitted
@@ -140,12 +242,12 @@ class KVRestoreEngineIntegrationTests(unittest.TestCase):
         ):
             engine._prefix_step()
 
-        self.assertIsNotNone(entry.gpu_lease)
-        self.assertIn(request.seq_id, entry.restore_waiters)
+        self.assertIsNone(entry.gpu_lease)
+        self.assertNotIn(request.seq_id, entry.restore_waiters)
         self.assertEqual(request.block_table, [])
         self.assertEqual(
             sum(item[0] == "enqueue" for item in runner.log),
-            1,
+            0,
         )
         assert_transfer_idle(self, manager, runner)
 

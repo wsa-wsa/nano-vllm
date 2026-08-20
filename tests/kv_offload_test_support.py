@@ -165,6 +165,24 @@ class FakeTransferRunner:
             )
         return tuple(completions)
 
+    def execute_kv_transfers(self, actions):
+        self.log.append(("execute", tuple(action.transfer_id for action in actions)))
+        if len(actions) == 1:
+            self.enqueue_kv_transfer(actions[0])
+            return self.poll_kv_transfers(True)
+        if self.enqueue_error is not None:
+            error, self.enqueue_error = self.enqueue_error, None
+            raise error
+        completions = []
+        for action in actions:
+            succeeded = self.outcomes.popleft() if self.outcomes else True
+            completions.append(KVTransferCompletion(
+                action,
+                succeeded,
+                None if succeeded else "fake_copy_failure",
+            ))
+        return tuple(completions)
+
     def drain_kv_transfers(self):
         self.log.append(("drain",))
         completions = []

@@ -202,6 +202,56 @@ class ModelRunner:
         else:
             raise ValueError("unknown KV transfer kind")
 
+    def _transfer_host_page(self, action: KVTransferAction) -> torch.Tensor:
+        pool = getattr(self, "pinned_kv_pool", None)
+        if pool is None:
+            raise RuntimeError("pinned KV storage is unavailable")
+        block_id = action.gpu_lease[0]
+        if not 0 <= block_id < self.kv_cache.size(2):
+            raise IndexError("KV transfer GPU block is outside the cache")
+        if not 0 < action.valid_tokens <= self.kv_cache.size(3):
+            raise ValueError("KV transfer valid-token extent is invalid")
+        host_page = pool.page(action.cpu_lease)
+        expected_shape = tuple(self.kv_cache[:, :, 0].shape)
+        if tuple(host_page.shape) != expected_shape:
+            raise RuntimeError("pinned and GPU KV page layouts differ")
+        if host_page.dtype != self.kv_cache.dtype:
+            raise RuntimeError("pinned and GPU KV page dtypes differ")
+        if host_page.device.type != "cpu" or not host_page.is_pinned():
+            raise RuntimeError("KV transfer host page must be pinned CPU memory")
+        return host_page
+
+    def execute_kv_transfers(
+        self,
+        actions: tuple[KVTransferAction, ...],
+    ) -> tuple[KVTransferCompletion, ...]:
+        """Copy a prepared run on the current stream and return quiescent results."""
+
+        actions = tuple(actions)
+        if not actions:
+            return ()
+        if len(actions) == 1:
+            if not self.enqueue_kv_transfer(actions[0]):
+                raise RuntimeError("the Runner rejected a prepared KV transfer")
+            return self.poll_kv_transfers(wait=True)
+        if len({action.transfer_id for action in actions}) != len(actions):
+            raise RuntimeError("a KV transfer batch contains duplicate IDs")
+        pages = tuple(self._transfer_host_page(action) for action in actions)
+        stream = torch.cuda.current_stream(self.kv_cache.device)
+        try:
+            for action, host_page in zip(actions, pages):
+                self._copy_kv_page(action, host_page)
+            stream.synchronize()
+        except BaseException as copy_error:
+            try:
+                stream.synchronize()
+            except BaseException as synchronize_error:
+                raise KVTransferQuiescenceError(
+                    "batched KV copy-stream quiescence could not be confirmed"
+                ) from synchronize_error
+            raise copy_error
+        return tuple(KVTransferCompletion(action, True) for action in actions)
+
     def enqueue_kv_transfer(self, action: KVTransferAction) -> bool:
         """Enqueue one page copy without publishing either residency."""
 
@@ -212,19 +262,7 @@ class ModelRunner:
             return False
         if action.transfer_id in pending:
             raise RuntimeError("KV transfer ID is already pending")
-        block_id = action.gpu_lease[0]
-        if not 0 <= block_id < self.kv_cache.size(2):
-            raise IndexError("KV transfer GPU block is outside the cache")
-        if not 0 < action.valid_tokens <= self.kv_cache.size(3):
-            raise ValueError("KV transfer valid-token extent is invalid")
-        host_page = pool.page(action.cpu_lease)
-        expected_shape = tuple(self.kv_cache[:, :, 0].shape)
-        if tuple(host_page.shape) != tuple(expected_shape):
-            raise RuntimeError("pinned and GPU KV page layouts differ")
-        if host_page.dtype != self.kv_cache.dtype:
-            raise RuntimeError("pinned and GPU KV page dtypes differ")
-        if host_page.device.type != "cpu" or not host_page.is_pinned():
-            raise RuntimeError("KV transfer host page must be pinned CPU memory")
+        host_page = self._transfer_host_page(action)
 
         try:
             ready_event = self._new_kv_transfer_event()

@@ -199,96 +199,84 @@ class LLMEngine:
         self,
         actions: tuple[KVTransferAction, ...],
     ) -> None:
-        manager = self.scheduler.block_manager
-        for index, action in enumerate(actions):
-            started_ns = None
-            try:
-                if action.kind is KVTransferKind.H2D:
-                    started_ns = perf_counter_ns()
-                accepted = self.model_runner.call(
-                    "enqueue_kv_transfer", action
-                )
-                if not accepted:
-                    raise RuntimeError("the Runner rejected a prepared KV transfer")
-            except KVTransferQuiescenceError:
-                self._abort_prepared_kv_transfers(actions[index + 1:])
-                raise
-            except BaseException:
-                self._abort_prepared_kv_transfers(actions[index:])
-                raise
-            try:
-                manager.mark_transfer_submitted(action)
-            except BaseException as mark_error:
-                try:
-                    completion = self._wait_for_kv_transfer(action)
-                    state = manager.pending_transfer_state(action)
-                    if state == "submitted":
-                        self._finalize_kv_transfer(completion)
-                        self._observe_h2d_transfer(action, completion, started_ns)
-                    elif state == "prepared":
-                        manager.abort_prepared_transfer(action)
-                except BaseException as cleanup_error:
-                    self._abort_prepared_kv_transfers(actions[index + 1:])
-                    if manager.pending_transfer_state(action) is not None:
-                        raise cleanup_error from mark_error
-                    add_note = getattr(mark_error, "add_note", None)
-                    if callable(add_note):
-                        add_note(
-                            "KV transfer cleanup also raised: "
-                            f"{cleanup_error!r}"
-                        )
-                    raise mark_error
-                self._abort_prepared_kv_transfers(actions[index + 1:])
-                raise mark_error
-            try:
-                completion = self._wait_for_kv_transfer(action)
-                self._finalize_kv_transfer(completion)
-                self._observe_h2d_transfer(action, completion, started_ns)
-            except BaseException:
-                self._abort_prepared_kv_transfers(actions[index + 1:])
-                raise
-
-    def _observe_h2d_transfer(
-        self,
-        action: KVTransferAction,
-        completion: KVTransferCompletion,
-        started_ns: int | None,
-    ) -> None:
-        if (
-            action.kind is not KVTransferKind.H2D
-            or not completion.succeeded
-            or started_ns is None
-        ):
+        if not actions:
             return
-        pool = self.scheduler.block_manager.pinned_kv_pool
+        manager = self.scheduler.block_manager
+        kinds = {action.kind for action in actions}
+        if len(kinds) != 1:
+            self._abort_prepared_kv_transfers(actions)
+            raise RuntimeError("a KV transfer batch must have one direction")
+        try:
+            for action in actions:
+                manager.mark_transfer_submitted(action)
+        except BaseException as mark_error:
+            cleanup_error = self._rollback_kv_transfer_batch(
+                actions,
+                "batch_mark_failure",
+            )
+            if cleanup_error is not None:
+                raise cleanup_error from mark_error
+            raise
+
+        started_ns = (
+            perf_counter_ns()
+            if KVTransferKind.H2D in kinds
+            else None
+        )
+        try:
+            completions = self.model_runner.call(
+                "execute_kv_transfers", actions
+            )
+            if tuple(item.action for item in completions) != actions:
+                raise RuntimeError("Runner returned a mismatched KV transfer batch")
+        except KVTransferQuiescenceError:
+            raise
+        except BaseException as copy_error:
+            cleanup_error = self._rollback_kv_transfer_batch(
+                actions,
+                "batch_copy_failure",
+            )
+            if cleanup_error is not None:
+                raise cleanup_error from copy_error
+            raise
+        self._finalize_kv_transfers(completions)
+        if started_ns is None or not all(item.succeeded for item in completions):
+            return
+        pool = manager.pinned_kv_pool
         if pool is None:
-            raise RuntimeError("completed H2D transfer has no pinned KV pool")
+            raise RuntimeError("completed H2D batch has no pinned KV pool")
         duration_us = max(
             1,
             (perf_counter_ns() - started_ns + 999) // 1_000,
         )
-        byte_count = (
-            pool.page_bytes * action.valid_tokens
-            + self.scheduler.block_manager.block_size - 1
-        ) // self.scheduler.block_manager.block_size
+        byte_count = sum(
+            (
+                pool.page_bytes * action.valid_tokens
+                + manager.block_size - 1
+            ) // manager.block_size
+            for action in actions
+        )
         self.scheduler.observe_h2d(byte_count, duration_us)
 
-    def _wait_for_kv_transfer(
+    def _rollback_kv_transfer_batch(
         self,
-        action: KVTransferAction,
-    ) -> KVTransferCompletion:
-        while True:
-            completions = self.model_runner.call("poll_kv_transfers", True)
-            if not completions:
-                raise RuntimeError("waiting for a KV transfer made no progress")
-            matched = None
-            for completion in completions:
-                if completion.action == action:
-                    matched = completion
+        actions: tuple[KVTransferAction, ...],
+        error_class: str,
+    ) -> BaseException | None:
+        manager = self.scheduler.block_manager
+        first_error = None
+        for action in reversed(actions):
+            try:
+                if manager.pending_transfer_state(action) == "submitted":
+                    manager.complete_transfer(
+                        KVTransferCompletion(action, False, error_class)
+                    )
                 else:
-                    self._finalize_kv_transfer(completion)
-            if matched is not None:
-                return matched
+                    manager.abort_prepared_transfer(action)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        return first_error
 
     def _finalize_kv_transfers(
         self,
