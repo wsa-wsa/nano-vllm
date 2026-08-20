@@ -43,6 +43,11 @@ class PrefixScheduler(Scheduler):
                 0,
             ),
         )
+        self._coalescing_max_output_tokens = getattr(
+            config,
+            "prefix_coalescing_max_output_tokens",
+            64,
+        )
         self._single_slot_resume_turn = False
 
     def schedule(self) -> SchedulerOutput:
@@ -399,8 +404,11 @@ class PrefixScheduler(Scheduler):
         prefix_width = self.prefix_coalescer.min_prefix_tokens
         if not prefix_width:
             return phase_candidates[:max_admissions]
+        eligible = tuple(seq for seq in phase_candidates if self._can_coalesce(seq))
+        if len(eligible) < 2:
+            return phase_candidates[:max_admissions]
         buckets = set()
-        for seq in phase_candidates:
+        for seq in eligible:
             if seq.num_prompt_tokens < prefix_width:
                 continue
             bucket = tuple(seq.token_ids[:prefix_width])
@@ -410,9 +418,9 @@ class PrefixScheduler(Scheduler):
         else:
             return phase_candidates[:max_admissions]
 
-        views = {seq.seq_id: self._prefix_request(seq) for seq in phase_candidates}
-        active_views = tuple(views[seq.seq_id] for seq in phase_candidates if seq.block_table)
-        ready_views = tuple(views[seq.seq_id] for seq in phase_candidates if not seq.block_table)
+        views = {seq.seq_id: self._prefix_request(seq) for seq in eligible}
+        active_views = tuple(views[seq.seq_id] for seq in eligible if seq.block_table)
+        ready_views = tuple(views[seq.seq_id] for seq in eligible if not seq.block_table)
         admitted = self.prefix_coalescer.plan_admissions(
             ready_views,
             active_views,
@@ -425,16 +433,29 @@ class PrefixScheduler(Scheduler):
         ordered = self.prefix_coalescer.order_prefills(
             tuple(
                 views[seq.seq_id]
-                for seq in phase_candidates
+                for seq in eligible
                 if seq.seq_id in eligible_ids
             )
         )
-        by_id = {seq.seq_id: seq for seq in phase_candidates}
-        return tuple(by_id[item.request_id] for item in ordered)
+        by_id = {seq.seq_id: seq for seq in eligible}
+        ordered_sequences = tuple(by_id[item.request_id] for item in ordered)
+        selected_ids = {seq.seq_id for seq in ordered_sequences}
+        ordered_iter = iter(ordered_sequences)
+        merged = []
+        for seq in phase_candidates:
+            if not self._can_coalesce(seq):
+                merged.append(seq)
+            elif seq.seq_id in selected_ids:
+                merged.append(next(ordered_iter))
+        return tuple(merged)
 
     def _prefix_request(self, seq: Sequence) -> PrefixRequest:
         cached_tokens = self.block_manager.match_prefix(seq.prompt_token_ids, touch=False)
         return PrefixRequest(seq.seq_id, tuple(seq.prompt_token_ids), cached_tokens)
+
+    def _can_coalesce(self, seq: Sequence) -> bool:
+        limit = self._coalescing_max_output_tokens
+        return not limit or seq.max_tokens <= limit
 
     def preempt(self, seq: Sequence):
         self.prefix_coalescer.discard(seq.seq_id)

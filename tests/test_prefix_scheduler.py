@@ -157,6 +157,60 @@ class PrefixSchedulerTests(unittest.TestCase):
         self.assertFalse(target._inflight)
         self.assertTrue(assert_manager_invariants(target.block_manager, requests))
 
+    def test_output_length_gate_controls_prefix_coalescing(self):
+        cases = (
+            (1, 1, 1, "boundary remains coalesced"),
+            (2, 1, 2, "long outputs bypass coalescing"),
+            (2, 0, 1, "zero disables the output-length gate"),
+        )
+        for max_tokens, output_limit, expected_count, label in cases:
+            with self.subTest(label):
+                target = scheduler(
+                    total=6,
+                    prefill=6,
+                    max_sequences=2,
+                    prefix_coalescing_min_tokens=2,
+                    prefix_coalescing_max_output_tokens=output_limit,
+                )
+                requests = (
+                    sequence([1, 2, 3], max_tokens=max_tokens),
+                    sequence([1, 2, 4], max_tokens=max_tokens),
+                )
+                for request in requests:
+                    target.add(request)
+
+                batch, = target.schedule().batches
+                self.assertEqual(len(batch.sequences), expected_count)
+                target.rollback(batch)
+                self.assertTrue(
+                    assert_manager_invariants(target.block_manager, requests)
+                )
+
+        target = scheduler(
+            total=12,
+            prefill=12,
+            max_sequences=4,
+            prefix_coalescing_min_tokens=2,
+            prefix_coalescing_max_output_tokens=1,
+        )
+        long_first = sequence([1, 2, 3], max_tokens=2)
+        producer = sequence([1, 2, 4], max_tokens=1)
+        follower = sequence([1, 2, 5], max_tokens=1)
+        long_last = sequence([1, 2, 6], max_tokens=2)
+        requests = (long_first, producer, follower, long_last)
+        for request in requests:
+            target.add(request)
+
+        batch, = target.schedule().batches
+        self.assertEqual(
+            tuple(plan.seq_id for plan in batch.sequences),
+            (long_first.seq_id, producer.seq_id, long_last.seq_id),
+        )
+        deferral, = target.prefix_coalescer.deferrals
+        self.assertEqual((deferral.follower_id, deferral.producer_id), (follower.seq_id, producer.seq_id))
+        target.rollback(batch)
+        self.assertTrue(assert_manager_invariants(target.block_manager, requests))
+
 
 if __name__ == "__main__":
     unittest.main()

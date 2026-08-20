@@ -1,19 +1,23 @@
 import unittest
 
+from nanovllm.config import Config
 from nanovllm.engine.prefix_coalescer import PrefixCoalescer, PrefixRequest
 
 
 class PrefixCoalescerTests(unittest.TestCase):
     def test_saved_work_floor_preserves_small_batch_latency_policy(self):
+        floor = Config.__dataclass_fields__["prefix_coalescing_min_saved_tokens"].default
+        self.assertEqual(floor, 5120)
+
         def requests(fanout):
-            shared = tuple(range(258))
+            shared = tuple(range(1280))
             return tuple(
                 PrefixRequest(index, shared + (1000 + index,))
                 for index in range(fanout)
             )
 
-        four_policy = PrefixCoalescer(256, min_saved_tokens=1024)
-        five_policy = PrefixCoalescer(256, min_saved_tokens=1024)
+        four_policy = PrefixCoalescer(256, min_saved_tokens=floor)
+        five_policy = PrefixCoalescer(256, min_saved_tokens=floor)
         four = four_policy.plan_admissions(requests(4), (), 8)
         five = five_policy.plan_admissions(requests(5), (), 8)
         self.assertEqual(len(four), 4)

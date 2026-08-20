@@ -19,9 +19,9 @@ def sequence(tokens, max_tokens=8):
     )
 
 
-def scheduler(total=8, prefill=8, max_sequences=8, blocks=32):
+def scheduler(total=8, prefill=8, max_sequences=8, blocks=32, **overrides):
     Sequence.block_size = BLOCK_SIZE
-    return PrefixScheduler(SimpleNamespace(
+    values = dict(
         max_num_seqs=max_sequences,
         max_num_batched_tokens=total,
         max_num_prefill_tokens=prefill,
@@ -30,7 +30,10 @@ def scheduler(total=8, prefill=8, max_sequences=8, blocks=32):
         num_kvcache_blocks=blocks,
         prefix_coalescing_min_tokens=0,
         prefix_coalescing_min_saved_tokens=0,
-    ))
+        prefix_coalescing_max_output_tokens=1,
+    )
+    values.update(overrides)
+    return PrefixScheduler(SimpleNamespace(**values))
 
 
 def allocate(manager, seq):
