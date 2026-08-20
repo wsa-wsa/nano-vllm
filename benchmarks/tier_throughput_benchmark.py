@@ -503,7 +503,7 @@ def parent(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> Non
         item["outputs_match"] for item in report["workloads"].values()
     )
 
-    payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    payload = json.dumps(report, separators=(",", ":"), sort_keys=True) + "\n"
     if args.output_json:
         output = Path(args.output_json)
         output.parent.mkdir(parents=True, exist_ok=True)
