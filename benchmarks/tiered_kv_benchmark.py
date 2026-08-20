@@ -434,11 +434,6 @@ def parent(args: argparse.Namespace) -> None:
             raise RuntimeError(
                 f"{scenario} materialization outputs differ"
             )
-    payload = json.dumps(report, separators=(",", ":"), sort_keys=True) + "\n"
-    if args.output_json:
-        output = Path(args.output_json)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(payload)
     print("FINAL_JSON " + json.dumps(report, sort_keys=True))
 
 
@@ -466,7 +461,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-saved-tokens", type=int, default=1024)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.75)
     parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--output-json")
     args = parser.parse_args()
     if not Path(args.model).is_dir():
         parser.error(f"model snapshot is not a directory: {args.model}")

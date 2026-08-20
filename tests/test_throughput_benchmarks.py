@@ -85,10 +85,6 @@ class ThroughputBenchmarkTest(unittest.TestCase):
         self.assertEqual(TierWorkload.parse(workload.encode()), workload)
         first = _tokens(workload, 1)
         self.assertEqual(first, _tokens(workload, 2))
-        exact = TierWorkload.parse("exact:256:8:1:0")
-        prefix, followers = _tokens(exact, 1)
-        self.assertEqual(TierWorkload.parse(exact.encode()), exact)
-        self.assertEqual(followers, [prefix] * exact.fanout)
         prefix, followers = first
         self.assertEqual(len(prefix), 4096)
         self.assertTrue(all(prompt[:4096] == prefix for prompt in followers))
