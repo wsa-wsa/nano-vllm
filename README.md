@@ -217,6 +217,32 @@ forced Restore and 393.5 for forced Recompute, or 99.88% of the best fixed
 route. The shorter cases remain 8.5%, 5.0%, 1.8%, and (fanout 2) 9.7% below
 their best fixed medians, so the policy is close but not uniformly optimal.
 
+### Batched multi-page restore
+
+Commit `f8a4ebc` batches consecutive full CPU-resident pages up to the
+existing transfer-credit limit and uses one quiescent copy boundary per batch.
+It was compared with its direct parent `5bfc2c2` in fresh processes ordered
+baseline/candidate/candidate/baseline, with one warmup and five timed repeats
+per process (10 samples per version). Short-output rows force Restore; the
+long-output guard uses Adaptive. P50/P95 values below are computed from the
+committed raw request records, and all output hashes match.
+
+| Workload | Metric | Before P50/P95 | After P50/P95 | Change P50/P95 |
+|---|---|---:|---:|---:|
+| 1K, fanout 8, output 1 | Request throughput (req/s) | 142.95 / 157.87 | 156.44 / 166.78 | **+9.4% / +5.6%** |
+| 1K, fanout 8, output 1 | TTFT (ms) | 55.97 / 69.35 | 51.14 / 68.45 | **-8.6% / -1.3%** |
+| 4K, fanout 4, output 1 | Request throughput (req/s) | 28.79 / 33.71 | 37.29 / 38.93 | **+29.6% / +15.5%** |
+| 4K, fanout 4, output 1 | TTFT (ms) | 139.16 / 154.75 | 107.26 / 117.84 | **-22.9% / -23.9%** |
+| 1K, fanout 8, output 128 Adaptive | Output throughput (tok/s) | 613.44 / 616.44 | 616.97 / 619.35 | +0.6% / +0.5% |
+| 1K, fanout 8, output 128 Adaptive | TPOT (ms) | 10.449 / 10.565 | 10.393 / 10.452 | -0.5% / -1.1% |
+
+The 1K and 4K H2D P50 fell 3.4% and 12.6%; logical transfer counts and bytes
+remain exactly 4/112 MiB and 16/448 MiB. The 256-token one-page control has no
+batching opportunity: H2D P50 changed from 3.327 to 3.377 ms (+1.5%) and
+request-throughput P95 changed -0.8%, so its noisier +15.4% P50 is not claimed
+as an implementation gain. The 128-token guard chooses Recompute, executes no
+H2D, and shows no Decode/output-throughput regression.
+
 Raw request-level samples, fixed token IDs, hashes, peak memory, D2H/H2D
 counts, bytes, synchronized time, decisions, and P50/P95 aggregates are stored
 in [optimized Prefix JSON](benchmarks/results/cache_throughput_optimized_rtx4060_20260820.json),
@@ -224,7 +250,8 @@ in [optimized Prefix JSON](benchmarks/results/cache_throughput_optimized_rtx4060
 [optimized Tier Graph JSON](benchmarks/results/tier_throughput_optimized_rtx4060_20260820.json),
 [pre-optimization Tier long-output JSON](benchmarks/results/tier_throughput_before_optimization_long_rtx4060_20260820.json),
 [Tier Eager JSON](benchmarks/results/tier_throughput_eager_rtx4060_20260820.json),
-and [Tier Eager single-request JSON](benchmarks/results/tier_throughput_eager_single_rtx4060_20260820.json).
+[Tier Eager single-request JSON](benchmarks/results/tier_throughput_eager_single_rtx4060_20260820.json),
+and [batched-restore A/B JSON](benchmarks/results/tier_restore_batch_rtx4060_20260820.json).
 The 4K sweep uses fanout 4: 4K x 8/16 needs 136/272 logical pages before
 Decode, beyond the 134-page upstream fixture. Results are local relative
 measurements and should not be extrapolated to another model, GPU, or power
@@ -232,7 +259,7 @@ state.
 
 ### Regression coverage
 
-`python -m unittest discover -v tests` runs 167 tests. The performance workloads
+`python -m unittest discover -v tests` runs 172 tests. The performance workloads
 cover shared-prefix coalescing, no-share fallback, partial-page COW, D2H/H2D,
 Graph/Eager execution, lifecycle cost, and adaptive materialization. The
 correctness suite additionally covers generation reuse, stale completions,
