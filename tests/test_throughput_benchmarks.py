@@ -109,7 +109,11 @@ class ThroughputBenchmarkTest(unittest.TestCase):
     def test_committed_raw_reports_are_complete(self):
         reports = (
             ("cache_throughput_rtx4060_20260820.json", 12),
+            ("cache_throughput_before_optimization_rtx4060_20260820.json", 5),
+            ("cache_throughput_optimized_rtx4060_20260820.json", 12),
             ("tier_throughput_rtx4060_20260820.json", 5),
+            ("tier_throughput_before_optimization_long_rtx4060_20260820.json", 1),
+            ("tier_throughput_optimized_rtx4060_20260820.json", 5),
             ("tier_throughput_eager_rtx4060_20260820.json", 2),
             ("tier_throughput_eager_single_rtx4060_20260820.json", 1),
         )
@@ -128,9 +132,14 @@ class ThroughputBenchmarkTest(unittest.TestCase):
                         else ("adaptive", "forced_restore", "forced_recompute")
                     )
                     for mode in modes:
+                        process_order = payload["method"]["process_order"]
+                        expected_samples = (
+                            process_order.count(mode)
+                            * payload["method"]["repeats_per_process"]
+                        )
                         self.assertEqual(
                             len(result[mode]["request_throughput_req_s"]["samples"]),
-                            10,
+                            expected_samples,
                         )
 
 

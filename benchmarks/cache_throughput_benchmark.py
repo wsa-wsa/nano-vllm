@@ -3,9 +3,9 @@
 
 The parent compares the upstream whole-block hash cache, the current Prefix
 Tree with in-flight coalescing disabled, and the complete Prefix runtime.  A
-fresh process is used for every item in the symmetric process order.  Each
-child loads the model once, warms every workload with disjoint token IDs, and
-emits all request-level samples as JSON.
+fresh process is used for every workload/mode item in the symmetric process
+order. Each child loads the model once, warms its workload with disjoint token
+IDs, and emits all request-level samples as JSON.
 """
 
 from __future__ import annotations
@@ -34,7 +34,11 @@ DEFAULT_MODEL = str(
     / "c1899de289a04d12100db370d81485cdf75e47ca"
 )
 MODES = ("upstream", "tree_only", "full")
-PROCESS_ORDER = ("upstream", "tree_only", "full", "full", "tree_only", "upstream")
+PROCESS_ORDER = (
+    "upstream", "tree_only", "full",
+    "tree_only", "full", "upstream",
+    "full", "upstream", "tree_only",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,13 +194,16 @@ def child(args: argparse.Namespace, workloads: tuple[Workload, ...]) -> None:
         maximum_budget = max(item.fanout * item.prompt_tokens for item in workloads)
         prefix_enabled = args.mode != "upstream"
         coalescing_tokens = args.coalescing_min_tokens if args.mode == "full" else 0
+        coalescing_saved_tokens = (
+            args.coalescing_min_saved_tokens if args.mode == "full" else 0
+        )
         llm = LLM(
             args.model,
             enforce_eager=args.eager,
             tensor_parallel_size=1,
             enable_prefix_cache=prefix_enabled,
             prefix_coalescing_min_tokens=coalescing_tokens,
-            prefix_coalescing_min_saved_tokens=0,
+            prefix_coalescing_min_saved_tokens=coalescing_saved_tokens,
             max_model_len=maximum_tokens + 8,
             max_num_batched_tokens=max(1200, maximum_budget + 32),
             max_num_prefill_tokens=max(1200, maximum_budget + 32),
@@ -412,31 +419,43 @@ def run_child(
 
 
 def parent(args: argparse.Namespace, workloads: tuple[Workload, ...]) -> None:
-    mode_results = {mode: [] for mode in MODES}
-    for process_index, mode in enumerate(PROCESS_ORDER, 1):
-        print(
-            f"[{process_index}/{len(PROCESS_ORDER)}] running {mode}",
-            flush=True,
-        )
-        mode_results[mode].append(run_child(args, mode, workloads))
+    mode_results = {
+        mode: {workload.key: [] for workload in workloads} for mode in MODES
+    }
+    total_processes = len(workloads) * len(PROCESS_ORDER)
+    process_index = 0
+    for workload in workloads:
+        for mode in PROCESS_ORDER:
+            process_index += 1
+            print(
+                f"[{process_index}/{total_processes}] running {workload.name} {mode}",
+                flush=True,
+            )
+            mode_results[mode][workload.key].append(
+                run_child(args, mode, (workload,))
+            )
 
     report = {
         "schema_version": 1,
         "method": {
             "process_order": list(PROCESS_ORDER),
-            "process_isolation": "fresh engine for each process-order item",
+            "process_isolation": (
+                "fresh process and engine for every workload/mode item in a "
+                "position-balanced rotation"
+            ),
             "warmups_per_process": args.warmups,
             "repeats_per_process": args.repeats,
             "timing": "CUDA synchronized after every engine step; load and completed-prefix setup excluded",
             "effective_hit_rate": "1 - actual Prefill Query Tokens / logical timed Prompt Tokens",
             "current_commit": args.current_commit,
             "upstream_commit": args.upstream_commit,
+            "coalescing_min_saved_tokens": args.coalescing_min_saved_tokens,
             "capacity_exclusions": (
                 "4K x 8/16 require 136/272 logical pages before Decode, "
                 "exceeding the 134-page upstream fixture; the 4K sweep uses fanout=4"
             ),
         },
-        "environment": mode_results["full"][0]["environment"],
+        "environment": mode_results["full"][workloads[0].key][0]["environment"],
         "workloads": {},
     }
     for workload in workloads:
@@ -445,7 +464,7 @@ def parent(args: argparse.Namespace, workloads: tuple[Workload, ...]) -> None:
         for mode in MODES:
             samples = [
                 sample
-                for process_result in mode_results[mode]
+                for process_result in mode_results[mode][workload.key]
                 for sample in process_result["results"][workload.key]["samples"]
             ]
             summary[mode] = _summarize(samples)
@@ -497,6 +516,11 @@ def parse_args() -> tuple[argparse.Namespace, tuple[Workload, ...]]:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--coalescing-min-tokens", type=int, default=256)
+    parser.add_argument(
+        "--coalescing-min-saved-tokens",
+        type=int,
+        default=1280,
+    )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.75)
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--output-json")
@@ -520,6 +544,8 @@ def parse_args() -> tuple[argparse.Namespace, tuple[Workload, ...]]:
         for item in workloads
     ):
         parser.error("invalid workload")
+    if args.coalescing_min_saved_tokens < 0:
+        parser.error("coalescing saved-token floor must be non-negative")
     if args.child:
         if args.mode is None or args.source_root is None:
             parser.error("child mode requires --mode and --source-root")

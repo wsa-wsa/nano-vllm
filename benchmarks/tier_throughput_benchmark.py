@@ -31,7 +31,8 @@ DEFAULT_MODEL = str(
 MODES = ("adaptive", "forced_restore", "forced_recompute")
 PROCESS_ORDER = (
     "adaptive", "forced_restore", "forced_recompute",
-    "forced_recompute", "forced_restore", "adaptive",
+    "forced_restore", "forced_recompute", "adaptive",
+    "forced_recompute", "adaptive", "forced_restore",
 )
 
 
@@ -187,6 +188,37 @@ def child(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None
                     )
 
                 policy.choose = force_restore
+            elif args.mode == "forced_recompute":
+                adaptive_choose = policy.choose
+
+                def force_recompute(snapshot):
+                    decision = adaptive_choose(snapshot)
+                    if snapshot.join_admissible or not snapshot.restore_admissible:
+                        return decision
+                    restore_us, recompute_us = policy.estimate(snapshot)
+                    return MaterializationDecision(
+                        MaterializationKind.RECOMPUTE,
+                        MaterializationReason.RECOMPUTE_FASTER,
+                        restore_us,
+                        recompute_us,
+                    )
+
+                policy.choose = force_recompute
+            choose = policy.choose
+
+            def record_choice(snapshot):
+                decision = choose(snapshot)
+                if active is not None and active["phase"] == "follower":
+                    active["materialization_estimates"].append({
+                        "snapshot": asdict(snapshot),
+                        "kind": decision.kind.value,
+                        "reason": decision.reason.value,
+                        "restore_us": decision.restore_us,
+                        "recompute_us": decision.recompute_us,
+                    })
+                return decision
+
+            policy.choose = record_choice
             llm.scheduler.materialization_policy = policy
 
         def add(prompt: list[int], sampling) -> object:
@@ -234,6 +266,7 @@ def child(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None
                     phase: {"d2h": 0.0, "h2d": 0.0}
                     for phase in ("setup", "follower")
                 },
+                "materialization_estimates": [],
             }
             setup_sampling = SamplingParams(
                 temperature=1.0, max_tokens=1, ignore_eos=True
@@ -256,11 +289,6 @@ def child(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None
             cpu_candidates = sum(manager.sequence_needs_restore(seq) for seq in sequences)
             if cpu_candidates != len(sequences):
                 raise RuntimeError("timed requests did not start from CPU-only Prefix hits")
-            if args.mode == "forced_recompute":
-                for sequence in sequences:
-                    if not manager.choose_sequence_recompute(sequence):
-                        raise RuntimeError("failed to force Prefix recomputation")
-
             before = manager.tier_snapshot()
             torch.cuda.synchronize()
             baseline_memory = torch.cuda.memory_allocated()
@@ -338,6 +366,9 @@ def child(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None
                 "decision_reasons": _counter_delta(
                     after["decision_reasons"], before["decision_reasons"]
                 ),
+                "materialization_estimates": active[
+                    "materialization_estimates"
+                ],
             }
             active = None
             return sample
@@ -391,6 +422,7 @@ def run_child(args: argparse.Namespace, mode: str, workloads: tuple[TierWorkload
         "--child",
         "--model", args.model,
         "--mode", mode,
+        "--source-root", args.current_root,
         "--repeats", str(args.repeats),
         "--warmups", str(args.warmups),
         "--cpu-kv-cache-mib", str(args.cpu_kv_cache_mib),
@@ -406,7 +438,8 @@ def run_child(args: argparse.Namespace, mode: str, workloads: tuple[TierWorkload
         check=True,
         capture_output=True,
         text=True,
-        env=child_environment(),
+        cwd=args.current_root,
+        env=child_environment(args.current_root),
     )
     records = [line for line in completed.stdout.splitlines() if line.startswith("CHILD_JSON ")]
     if len(records) != 1:
@@ -453,23 +486,37 @@ def _tier_summary(samples: list[dict]) -> dict:
 
 
 def parent(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> None:
-    mode_results = {mode: [] for mode in MODES}
-    for process_index, mode in enumerate(PROCESS_ORDER, 1):
-        print(f"[{process_index}/{len(PROCESS_ORDER)}] running {mode}", flush=True)
-        mode_results[mode].append(run_child(args, mode, workloads))
+    mode_results = {
+        mode: {workload.key: [] for workload in workloads} for mode in MODES
+    }
+    total_processes = len(workloads) * len(PROCESS_ORDER)
+    process_index = 0
+    for workload in workloads:
+        for mode in PROCESS_ORDER:
+            process_index += 1
+            print(
+                f"[{process_index}/{total_processes}] running {workload.name} {mode}",
+                flush=True,
+            )
+            mode_results[mode][workload.key].append(
+                run_child(args, mode, (workload,))
+            )
 
     report = {
         "schema_version": 1,
         "method": {
             "process_order": list(PROCESS_ORDER),
-            "process_isolation": "fresh engine for each process-order item",
+            "process_isolation": (
+                "fresh process and engine for every workload/mode item in a "
+                "position-balanced rotation"
+            ),
             "warmups_per_process": args.warmups,
             "repeats_per_process": args.repeats,
             "timing": "CUDA synchronized after every step and transfer; producer plus D2H setup excluded",
             "coalescing": "disabled to isolate CPU-tier H2D single-flight",
             "commit": args.current_commit,
         },
-        "environment": mode_results["adaptive"][0]["environment"],
+        "environment": mode_results["adaptive"][workloads[0].key][0]["environment"],
         "workloads": {},
     }
     for workload in workloads:
@@ -478,7 +525,7 @@ def parent(args: argparse.Namespace, workloads: tuple[TierWorkload, ...]) -> Non
         for mode in MODES:
             samples = [
                 sample
-                for result in mode_results[mode]
+                for result in mode_results[mode][workload.key]
                 for sample in result["results"][workload.key]["samples"]
             ]
             summary[mode] = _tier_summary(samples)
@@ -516,6 +563,11 @@ def parse_args() -> tuple[argparse.Namespace, tuple[TierWorkload, ...]]:
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--source-root", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--current-root",
+        default=str(Path(__file__).resolve().parents[1]),
+    )
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--cpu-kv-cache-mib", type=float, default=512.0)
@@ -538,8 +590,8 @@ def parse_args() -> tuple[argparse.Namespace, tuple[TierWorkload, ...]]:
         for item in workloads
     ):
         parser.error("invalid workload")
-    if args.child and args.mode is None:
-        parser.error("child mode requires --mode")
+    if args.child and (args.mode is None or args.source_root is None):
+        parser.error("child mode requires --mode and --source-root")
     if not args.child and args.mode is not None:
         parser.error("--mode is reserved for child processes")
     return args, workloads
