@@ -234,7 +234,7 @@ class ModelRunnerTests(unittest.TestCase):
             [((1, 2), (3, -1)), ((1, 9), (3, -1)), (0.5, 1.0), (0.5, 1.25)],
         )
 
-    def test_execute_model_routes_full_prefill_and_dense_decode(self):
+    def test_execute_model_routes_prefill_and_decode_shapes(self):
         target = scheduler(total=1, prefill=1, max_sequences=1)
         target.add(sequence([7]))
         prefill_batch, = target.schedule().batches
@@ -255,6 +255,23 @@ class ModelRunnerTests(unittest.TestCase):
         )
         self.assertEqual(prefill_calls, [(prefill_batch, False), True])
         target.rollback(prefill_batch)
+
+        cached = sequence(range(BLOCK_SIZE + 1))
+        cached.num_cached_tokens = BLOCK_SIZE
+        cached.num_scheduled_tokens = 1
+        cached.block_table[:] = [0, 1]
+        cached_plan = ScheduledSequence.from_sequence(
+            cached, BLOCK_SIZE, BLOCK_SIZE, 1
+        )
+        cached_batch = ScheduleBatch(
+            2,
+            BatchPhase.FRESH_PREFILL,
+            (cached_plan,),
+            sample_targets=(SampleTarget(0, 0),),
+        )
+        prefill_calls.clear()
+        prefill_runner.execute_model(cached_batch)
+        self.assertEqual(prefill_calls, [(cached_batch, True), False])
 
         seq = sequence([1, 2])
         seq.block_table[:] = [0]

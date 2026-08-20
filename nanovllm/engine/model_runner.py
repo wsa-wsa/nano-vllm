@@ -458,7 +458,7 @@ class ModelRunner:
         if not cls._samples_all_sequences(batch):
             return False
         for item in batch.sequences:
-            if not item.write_kv or item.query_start != item.sequence.num_cached_tokens:
+            if not item.write_kv or item.query_start:
                 return False
             if item.query_token_count != item.sequence.num_scheduled_tokens:
                 return False
