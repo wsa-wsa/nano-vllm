@@ -159,18 +159,23 @@ class PrefixSchedulerTests(unittest.TestCase):
 
     def test_output_length_gate_controls_prefix_coalescing(self):
         cases = (
+            (128, None, 1, "the production default permits profitable long outputs"),
             (1, 1, 1, "boundary remains coalesced"),
             (2, 1, 2, "long outputs bypass coalescing"),
             (2, 0, 1, "zero disables the output-length gate"),
         )
         for max_tokens, output_limit, expected_count, label in cases:
             with self.subTest(label):
+                overrides = {}
+                if output_limit is not None:
+                    overrides["prefix_coalescing_max_output_tokens"] = output_limit
                 target = scheduler(
                     total=6,
                     prefill=6,
                     max_sequences=2,
                     prefix_coalescing_min_tokens=2,
-                    prefix_coalescing_max_output_tokens=output_limit,
+                    prefix_coalescing_min_saved_tokens=2,
+                    **overrides,
                 )
                 requests = (
                     sequence([1, 2, 3], max_tokens=max_tokens),

@@ -46,7 +46,7 @@ class PrefixScheduler(Scheduler):
         self._coalescing_max_output_tokens = getattr(
             config,
             "prefix_coalescing_max_output_tokens",
-            64,
+            0,
         )
         self._single_slot_resume_turn = False
 

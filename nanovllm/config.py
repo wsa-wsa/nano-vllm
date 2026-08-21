@@ -15,7 +15,7 @@ class Config:
     enable_prefix_cache: bool = False
     prefix_coalescing_min_tokens: int = 256
     prefix_coalescing_min_saved_tokens: int = 5120
-    prefix_coalescing_max_output_tokens: int = 1
+    prefix_coalescing_max_output_tokens: int = 0
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
     eos: int = -1

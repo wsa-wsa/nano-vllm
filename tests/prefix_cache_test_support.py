@@ -3,6 +3,7 @@
 from collections import Counter
 from types import SimpleNamespace
 
+from nanovllm.config import Config
 from nanovllm.engine.batch import ModelRunnerOutput
 from nanovllm.engine.prefix_scheduler import PrefixScheduler
 from nanovllm.engine.sequence import Sequence, SequenceStatus
@@ -30,7 +31,9 @@ def scheduler(total=8, prefill=8, max_sequences=8, blocks=32, **overrides):
         num_kvcache_blocks=blocks,
         prefix_coalescing_min_tokens=0,
         prefix_coalescing_min_saved_tokens=0,
-        prefix_coalescing_max_output_tokens=1,
+        prefix_coalescing_max_output_tokens=(
+            Config.__dataclass_fields__["prefix_coalescing_max_output_tokens"].default
+        ),
     )
     values.update(overrides)
     return PrefixScheduler(SimpleNamespace(**values))
