@@ -13,7 +13,7 @@ A lightweight vLLM implementation built from scratch.
 ## Key Features
 
 * 🚀 **Fast offline inference** - Comparable inference speeds to vLLM
-* 📖 **Readable codebase** - Clean implementation in ~ 1,200 lines of Python code
+* 📖 **Readable codebase** - Focused implementation in about 3,000 lines of Python
 * ⚡ **Optimization Suite** - Prefix caching, Tensor Parallelism, Torch compilation, CUDA graph, etc.
 
 ## Installation
@@ -42,6 +42,22 @@ prompts = ["Hello, Nano-vLLM."]
 outputs = llm.generate(prompts, sampling_params)
 outputs[0]["text"]
 ```
+
+## Prefix Cache Performance
+
+The fixed matrix uses 1K-token prefixes with fan-out 8; Partial COW uses a
+200-token prefix. Output is the number of generated completion tokens.
+
+| Workload | Output | Metric | Upstream | Prefix cache | Change | Prefill query tokens |
+|---|---:|---|---:|---:|---:|---:|
+| No sharing | 1 | req/s | 22.69 | 22.82 | 1.006x | 8,200 → 8,200 |
+| No sharing | 128 | output tok/s | 594.27 | 605.73 | 1.019x | 8,200 → 8,200 |
+| Completed prefix | 1 | req/s | 192.54 | 681.76 | 3.541x | 8 → 8 |
+| Completed prefix | 128 | output tok/s | 813.55 | 841.67 | 1.035x | 8 → 8 |
+| In-flight sharing | 1 | req/s | 22.32 | 129.76 | 5.814x | 8,200 → 1,032 |
+| In-flight sharing | 128 | output tok/s | 598.09 | 808.74 | 1.352x | 8,200 → 1,032 |
+| Partial COW | 1 | req/s | 125.68 | 879.48 | 6.998x | 1,608 → 8 |
+| Partial COW | 128 | output tok/s | 982.44 | 1,069.34 | 1.088x | 1,608 → 8 |
 
 ## Benchmark
 
